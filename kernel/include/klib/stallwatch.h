@@ -21,6 +21,7 @@
 
 #define STALL_SLOTS 8             /* 最多跟踪 8 个 CPU */
 #define STALL_NONE  0xFFFFFFFFu
+#define STALL_LOCK_DEPTH 4        /* 每核最多跟踪的嵌套持锁层数 */
 
 typedef struct stall_slot {
     volatile uint64_t seq;        /* 心跳: 每次中断/异常/系统调用入口 +1   */
@@ -38,6 +39,17 @@ typedef struct stall_slot {
     volatile uint64_t wait_lock;  /* 正在等的那把锁                        */
     volatile uint64_t wait_site;  /* 等锁点                                */
     volatile uint64_t kernel_busy;/* 1 = 当前处在本核的内核上下文里         */
+    /* LAPIC 定时器状态: 区分"停掉后没重臂"和"已重臂但中断没进来"。
+       site: 1=Switch 入口, 2=Yield, 3=PAUSE, 4=Sleep, 5=Exit。 */
+    volatile uint64_t timer_armed;/* 1 = 最近一次操作是 Oneshot 重臂        */
+    volatile uint64_t timer_site; /* 停定时器的调用点编号                   */
+    /* 嵌套持锁栈: 只跟踪栈顶会漏掉外层锁; 看门狗靠这张表在整机范围
+       内定位"谁持有被等待的锁"。 */
+    volatile uint64_t held_lock[STALL_LOCK_DEPTH];
+    volatile uint64_t held_site[STALL_LOCK_DEPTH];
+    volatile uint64_t held_tsc[STALL_LOCK_DEPTH];
+    volatile uint32_t held_depth;
+    volatile uint32_t _held_pad;
 } stall_slot_t;
 
 /* TSC 原始值 (看门狗用它做"持锁/等锁多久"的判据, 不依赖任何时钟校准) */
@@ -74,7 +86,20 @@ static inline void stall_note_entry(uint64_t rip, uint64_t rsp,
    看门狗据此判断"这个核是不是真的停了"。 */
 static inline void stall_note_beat(void) {
     stall_slot_t *s = (stall_slot_t *)&g_stall_slots[stall_cpu_index()];
-    __atomic_add_fetch(&s->seq, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&s->seq, 1, __ATOMIC_RELEASE);}
+
+/* LAPIC 定时器状态: 区分"停掉后没重臂"和"已重臂但中断没进来"。
+   site: 1=Switch 入口, 2=Yield, 3=PAUSE, 4=Sleep, 5=Exit。 */
+static inline void stall_note_timer_stop(uint64_t site) {
+    stall_slot_t *s = (stall_slot_t *)&g_stall_slots[stall_cpu_index()];
+    s->timer_armed = 0;
+    s->timer_site = site;
+}
+
+static inline void stall_note_timer_armed(void) {
+    stall_slot_t *s = (stall_slot_t *)&g_stall_slots[stall_cpu_index()];
+    s->timer_armed = 1;
+    s->timer_site = 0;
 }
 
 /* 内核上下文标记: 进入系统调用/异常处理时置 1, 退出时清 0。
@@ -102,27 +127,62 @@ static inline void stall_note_lock_wait(uint64_t lock_addr, uint64_t site) {
 static inline void stall_note_lock_acquired(uint64_t lock_addr, uint64_t site) {
     uint32_t me = stall_cpu_index();
     stall_slot_t *s = (stall_slot_t *)&g_stall_slots[me];
-    s->lock = 0;
-    s->lock_site = 0;
+    uint32_t d = s->held_depth;
+    if (d < STALL_LOCK_DEPTH) {
+        s->held_lock[d] = lock_addr;
+        s->held_site[d] = site;
+        s->held_tsc[d] = stall_tsc();
+        s->held_depth = d + 1;
+    } else {
+        d = STALL_LOCK_DEPTH - 1;   /* 栈满: 至少让 legacy 字段指向最内层 */
+        s->held_lock[d] = lock_addr;
+        s->held_site[d] = site;
+        s->held_tsc[d] = stall_tsc();
+    }
+    s->lock = lock_addr;
+    s->lock_site = site;
     s->wait_since = 0;
     s->wait_lock = 0;
     s->wait_site = 0;
     s->holder = me;
     s->holder_rip = site;
-    s->held_since = stall_tsc();
-    (void)lock_addr;
+    s->held_since = s->held_tsc[d];
 }
 
-static inline void stall_note_lock_released(void) {
+static inline void stall_note_lock_released(uint64_t lock_addr) {
     stall_slot_t *s = (stall_slot_t *)&g_stall_slots[stall_cpu_index()];
-    s->lock = 0;
-    s->lock_site = 0;
+    uint32_t d = s->held_depth;
+    if (d == 0) return;
+    int found = -1;
+    for (int i = (int)d - 1; i >= 0; i--) {
+        if (s->held_lock[i] == lock_addr) { found = i; break; }
+    }
+    /* 释放的锁不在栈里: 可能是 trylock 成功路径没有记录, 别动别人的记录 */
+    if (found < 0) return;
+    for (uint32_t i = (uint32_t)found; i + 1 < d; i++) {
+        s->held_lock[i] = s->held_lock[i + 1];
+        s->held_site[i] = s->held_site[i + 1];
+        s->held_tsc[i]  = s->held_tsc[i + 1];
+    }
+    d--;
+    s->held_depth = d;
     s->wait_since = 0;
     s->wait_lock = 0;
     s->wait_site = 0;
-    s->holder = STALL_NONE;
-    s->holder_rip = 0;
-    s->held_since = 0;
+    if (d != 0) {
+        uint32_t top = d - 1;
+        s->lock = s->held_lock[top];
+        s->lock_site = s->held_site[top];
+        s->holder = stall_cpu_index();
+        s->holder_rip = s->held_site[top];
+        s->held_since = s->held_tsc[top];
+    } else {
+        s->lock = 0;
+        s->lock_site = 0;
+        s->holder = STALL_NONE;
+        s->holder_rip = 0;
+        s->held_since = 0;
+    }
 }
 
 /* 看门狗: 由时钟中断/调度向量定期调用 (见 stallwatch.cpp) */

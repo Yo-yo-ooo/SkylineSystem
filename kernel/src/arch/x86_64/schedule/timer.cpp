@@ -12,6 +12,7 @@
 #include <arch/x86_64/schedule/syscall.h>
 #include <arch/x86_64/vmm/vmm.h>
 #include <arch/x86_64/simd/simd.h>
+#include <klib/stallwatch.h>
 #include <klib/algorithm/queue.h>
 #include <klib/algorithm/art.h>
 #include <atomic/atomic.h>
@@ -21,6 +22,8 @@
 #define TIMER_MAX_TIMEOUT_MS (TV_SIZE * TV_SIZE * TV_SIZE)
 
 extern volatile bool need_resched_flags[];
+extern volatile uint64_t g_sched_preempt_tick;
+extern void SchedAccountPreemptLatency(uint32_t cpu_id);
 
 static void WakeupTimerThread(cpu_t* cpu, thread_t* t) {
     t->timer_bucket = nullptr; t->timer_next = nullptr; t->timer_prev = nullptr;
@@ -74,9 +77,10 @@ namespace Schedule {
             if (chunk >= TIMER_MAX_TIMEOUT_MS) chunk = TIMER_MAX_TIMEOUT_MS - 1;
             
             LAPIC::StopTimer();
+            stall_note_timer_stop(4);
             thread_t* current = Schedule::this_thread();
             cpu_t* cpu = this_cpu();
-            uint64_t now = PIT::TimeSinceBootMS();
+            uint64_t now = PIT::FineMS();
             uint64_t expires = now + chunk;
             
             uint64_t rflags;
@@ -94,7 +98,15 @@ namespace Schedule {
             spinlock_unlock(&cpu->sched_lock);
             asm volatile("push %0\n\tpopfq" :: "r"(rflags) : "memory");
 
-            if (expires > PIT::TimeSinceBootMS()) Schedule::Yield();
+            if (expires > PIT::FineMS()) {
+                Schedule::Yield();
+            } else {
+                /* 不 Yield 也必须恢复本核节拍：上面 StopTimer 已经停掉
+                   LAPIC；若这里直接返回，该核会失去 SCHED_VEC 心跳
+                   （实测出现过 CPU 心跳停滞 3~15s 的现场）。 */
+                LAPIC::Oneshot(SCHED_VEC, cpu->lapic_ticks);
+                stall_note_timer_armed();
+            }
             ms -= chunk;
         }
     }
@@ -106,8 +118,10 @@ namespace Schedule {
     void TimerTickWheels() {
         cpu_t *cpu = this_cpu();
         if (!cpu) return;
-        uint64_t now = PIT::TimeSinceBootMS();
+        uint64_t now = PIT::FineMS();
         if (now == cpu->timer_last_tick) return;
+        if (cpu->timer_last_tick == 0 || cpu->timer_last_tick > now)
+            cpu->timer_last_tick = now;
 
         uint64_t rflags;
         asm volatile("pushfq\n\tcli\n\tpop %0" : "=r"(rflags) :: "memory");
@@ -152,6 +166,8 @@ namespace Schedule {
         if (!cpu) return;
         if (__atomic_load_n(&need_resched_flags[cpu->id], __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&need_resched_flags[cpu->id], false, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_sched_preempt_tick, 1u, __ATOMIC_RELAXED);
+            SchedAccountPreemptLatency(cpu->id);
             Schedule::Yield();
         }
     }

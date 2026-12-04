@@ -41,6 +41,10 @@ namespace PIT
         不受 IF / 中断路由影响), 未校准退回 TimeSinceBootMS()。 */
     uint64_t MonotonicMS();
 
+    /* 定时器轮专用 1ms 细粒度时钟：优先 HPET（全局 ns 计数器），
+     * HPET 不可用回退 TimeSinceBootMS()。不用于 vruntime 记账。 */
+    uint64_t FineMS();
+
     uint64_t GetFrequency();
     void SetFrequency(uint64_t frequency);
     void Tick();

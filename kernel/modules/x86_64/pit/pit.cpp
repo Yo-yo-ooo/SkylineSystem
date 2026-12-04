@@ -7,6 +7,7 @@
 #include <arch/x86_64/schedule/sched.h>
 #include <arch/x86_64/lapic/lapic.h>
 #include <arch/x86_64/smp/smp.h>
+#include <arch/x86_64/drivers/hpet/hpet.h>
 #include <fs/fc.h>
 
 extern uint64_t mktime (uint32_t year, uint32_t mon,
@@ -25,7 +26,7 @@ namespace PIT
     uint64_t TicksSinceBoot = 0;
     uint64_t MicroSecondOffset = 0;
     uint16_t Divisor = 65535;
-    uint16_t NonMusicDiv = 5000;
+    uint16_t NonMusicDiv = 5000;   /* 238 Hz；1000Hz 实测反而拉高 cursor 抖动 */
     bool Inited = false;
     uint64_t freq = GetFrequency();
     int32_t FreqAdder = 1;
@@ -219,9 +220,19 @@ namespace PIT
         return (TicksSinceBoot*1000000)/freq + MicroSecondOffset;
     }
 
-    uint64_t MonotonicMS()
+    /* 1ms 细粒度时钟：优先 HPET（全局 ns 计数器），不可用回退 PIT ms。
+       只给定时器轮/Sleep 用；vruntime 记账仍用 TimeSinceBootMS。 */
+    uint64_t FineMS()
     {
-        if (!Inited)
+        if (HPET::Available()) {
+            uint64_t ns = HPET::GetTimeNS();
+            if (ns) return ns / 1000000ULL;
+        }
+        return TimeSinceBootMS();
+    }
+
+    uint64_t MonotonicMS()
+    {        if (!Inited)
             return 0;
 
         /* 时钟口径: 以**全局 PIT 节拍**为准, 而不是裸 TSC。

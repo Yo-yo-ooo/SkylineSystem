@@ -1,0 +1,154 @@
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -6212,7 +6212,15 @@
+     case 0xA:
+         /* Architectural Performance Monitoring Leaf */
+         if (cpu->enable_pmu) {
+-            x86_cpu_get_supported_cpuid(0xA, count, eax, ebx, ecx, edx);
++            if (tcg_enabled()) {
++                /* TCG test PMU: one 48-bit fixed instructions-retired counter. */
++                *eax = 2;       /* version 2, zero general-purpose counters */
++                *ebx = 0;
++                *ecx = 0;
++                *edx = 1 | (48 << 5);
++            } else {
++                x86_cpu_get_supported_cpuid(0xA, count, eax, ebx, ecx, edx);
++            }
+         } else {
+             *eax = 0;
+             *ebx = 0;
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -166,6 +166,13 @@
+         cflags |= CF_NO_GOTO_TB;
+     }
+ 
++#if defined(TARGET_I386) && !defined(CONFIG_USER_ONLY)
++    /* Account every TB separately while the test PMU is enabled. */
++    if (unlikely(X86_CPU(cpu)->enable_pmu)) {
++        cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
++    }
++#endif
++
+     return cflags;
+ }
+ 
+@@ -471,6 +478,26 @@
+ 
+     trace_exec_tb_exit(last_tb, *tb_exit);
+ 
++#if defined(TARGET_I386) && !defined(CONFIG_USER_ONLY)
++    if (*tb_exit <= TB_EXIT_IDX1 && unlikely(X86_CPU(cpu)->enable_pmu)) {
++        X86CPU *x86_cpu = X86_CPU(cpu);
++        CPUX86State *x86_env = &x86_cpu->env;
++        unsigned int cpl = itb->flags & HF_CPL_MASK;
++        uint64_t domain = cpl == 0 ? 1 : 2;
++
++        if ((x86_env->msr_global_ctrl & (1ULL << 32)) &&
++            (x86_env->msr_fixed_ctr_ctrl & domain)) {
++            uint64_t old = x86_env->msr_fixed_counters[0];
++            uint64_t next = (old + itb->icount) & ((1ULL << 48) - 1);
++
++            x86_env->msr_fixed_counters[0] = next;
++            if (next < old) {
++                x86_env->msr_global_status |= 1;
++            }
++        }
++    }
++#endif
++
+     if (*tb_exit > TB_EXIT_IDX1) {
+         /* We didn't start executing this TB (eg because the instruction
+          * counter hit zero); we must restore the guest PC to the address
+--- a/target/i386/tcg/sysemu/misc_helper.c
++++ b/target/i386/tcg/sysemu/misc_helper.c
+@@ -141,6 +141,7 @@
+ {
+     uint64_t val;
+     CPUState *cs = env_cpu(env);
++    X86CPU *x86_cpu = env_archcpu(env);
+ 
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 1, GETPC());
+ 
+@@ -292,6 +293,34 @@
+         env->msr_bndcfgs = val;
+         cpu_sync_bndcs_hflags(env);
+         break;
++    case MSR_CORE_PERF_FIXED_CTR0:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        env->msr_fixed_counters[0] = val & ((1ULL << 48) - 1);
++        break;
++    case MSR_CORE_PERF_FIXED_CTR_CTRL:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        env->msr_fixed_ctr_ctrl = val & 0x7;
++        break;
++    case MSR_CORE_PERF_GLOBAL_STATUS:
++        /* Global status is read-only. */
++        goto error;
++    case MSR_CORE_PERF_GLOBAL_CTRL:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        env->msr_global_ctrl = val & (1ULL << 32);
++        break;
++    case MSR_CORE_PERF_GLOBAL_OVF_CTRL:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        env->msr_global_ovf_ctrl = val & 1;
++        env->msr_global_status &= ~(val & 1);
++        break;
+     default:
+         if ((uint32_t)env->regs[R_ECX] >= MSR_MC0_CTL
+             && (uint32_t)env->regs[R_ECX] < MSR_MC0_CTL +
+@@ -458,6 +487,36 @@
+         val = (cs->nr_threads * cs->nr_cores) | (cs->nr_cores << 16);
+         break;
+     }
++    case MSR_CORE_PERF_FIXED_CTR0:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        val = env->msr_fixed_counters[0];
++        break;
++    case MSR_CORE_PERF_FIXED_CTR_CTRL:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        val = env->msr_fixed_ctr_ctrl;
++        break;
++    case MSR_CORE_PERF_GLOBAL_STATUS:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        val = env->msr_global_status;
++        break;
++    case MSR_CORE_PERF_GLOBAL_CTRL:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        val = env->msr_global_ctrl;
++        break;
++    case MSR_CORE_PERF_GLOBAL_OVF_CTRL:
++        if (!x86_cpu->enable_pmu) {
++            goto error;
++        }
++        val = env->msr_global_ovf_ctrl;
++        break;
+     default:
+         if ((uint32_t)env->regs[R_ECX] >= MSR_MC0_CTL
+             && (uint32_t)env->regs[R_ECX] < MSR_MC0_CTL +
+@@ -472,6 +531,9 @@
+     }
+     env->regs[R_EAX] = (uint32_t)(val);
+     env->regs[R_EDX] = (uint32_t)(val >> 32);
++    return;
++error:
++    raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+ }
+ 
+ void helper_flush_page(CPUX86State *env, target_ulong addr)

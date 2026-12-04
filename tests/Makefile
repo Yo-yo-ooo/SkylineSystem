@@ -225,6 +225,13 @@ bin/sched_test: sched/main.cpp
 	@mkdir -p bin
 	$(CXX) -std=gnu++17 -O2 -g -Wall -Wextra -Wno-unused-parameter sched/main.cpp -o $@
 
+# PMU CPUID.0AH 位域解码 (纯头文件, 不链接内核; 无真机时的探测逻辑门禁)
+pmu: bin/pmu_test
+bin/pmu_test: pmu/main.cpp
+	@mkdir -p bin
+	$(CXX) -std=gnu++17 -O2 -g -Wall -Wextra -Wno-unused-parameter \
+	  -I ../kernel/include pmu/main.cpp -o $@
+
 # 三个已修缺陷的最小确定性回归
 fc-reg: bin/fc_reg
 bin/fc_reg: common/kernel_shim.cpp fc/regression.cpp $(HEAP_SRC) $(FC_SRC) $(ART_SRC)

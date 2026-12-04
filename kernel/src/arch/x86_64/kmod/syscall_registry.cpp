@@ -8,7 +8,8 @@
  *     其中 0..28 与 31 的实现由 Tier1 内建组件 (kernel.syscall.<family>)
  *     注册；29(SYSCALL_KMOD_INFO)、30(SYSCALL_KMOD_PROBE) 由 Tier0 治理层
  *     内部实现（30 标记 SWAPPABLE，允许模块在能力(KMOD_CAP_SYSCALL_OVERRIDE)
- *     约束下替换"实现"，语义不变）。32..63 保留未定义。
+ *     约束下替换"实现"，语义不变）。32 为 Tier0 调试槽 sched_ctl，
+ *     33..63 保留未定义。
  *   - 128..511 是动态命名空间槽：模块声明各自命名空间 + 能力
  *     (KMOD_CAP_SYSCALL_IMPL) 才能注册实现；内核只做机械校验。
  *   - syscall.cpp 的固定 dispatch 在治理槽（0..63 + 128..511）上安装
@@ -23,6 +24,10 @@
  * ==========================================================================*/
 #include <kmod/kmod_internal.h>
 
+/* 与 kernel/include/arch/x86_64/schedule/syscalln.h 的 SYSCALL_SCHED_CTL 一致。
+ * 放在宿主编译分支之外：host 构建也要初始化该槽（实现是 ENOSYS 桩）。 */
+#define KMOD_SYSCALL_SCHED_CTL 32u
+
 #ifdef __KERNEL_TEST_HOST__
 #include <cstring>
 #else
@@ -31,6 +36,41 @@
 #include <arch/x86_64/schedule/sched.h>
 #include <arch/x86_64/vmm/vmm.h>
 #include <arch/x86_64/cpu/smap.h>
+
+/* 32 (sched_ctl) 的 Tier0 实现包装，定义在 schedule/sched_rip.cpp。
+ * 不经过 .kout 导出表：这是内核内部调试槽，不对模块暴露。 */
+extern "C" int32_t SchedCtlGet(void);
+extern "C" int32_t SchedCtlSet(int32_t mode);
+extern "C" int32_t SchedCtlRaw(void);
+extern "C" uint32_t SchedCtlPmuInfo(void);
+extern "C" uint64_t SchedCtlPreemptReq(void);
+extern "C" uint64_t SchedCtlPreemptFires(void);
+extern "C" uint64_t SchedCtlPreemptSelf(void);
+extern "C" uint64_t SchedCtlPreemptIpi(void);
+extern "C" uint64_t SchedCtlPreemptConsumed(void);
+extern "C" uint64_t SchedCtlPreemptTick(void);
+extern "C" uint64_t SchedCtlWakeLatCount(void);
+extern "C" uint64_t SchedCtlWakeLatSum(void);
+extern "C" uint64_t SchedCtlWakeLatMax(void);
+extern "C" uint64_t SchedCtlIpiLatCount(void);
+extern "C" uint64_t SchedCtlIpiLatSum(void);
+extern "C" uint64_t SchedCtlIpiLatMax(void);
+extern "C" uint64_t SchedCtlTickGapCount(void);
+extern "C" uint64_t SchedCtlTickGapSum(void);
+extern "C" uint64_t SchedCtlTickGapMax(void);
+extern "C" void SchedCtlResetTickGap(void);
+extern "C" uint64_t SchedCtlSlowSyscallCount(void);
+extern "C" uint32_t SchedCtlTestMsrSafe(void);
+extern "C" uint64_t SchedCtlPmuSelfTest(void);
+extern "C" uint32_t SchedCtlPmuReadyBitmap(void);
+extern "C" uint64_t SchedCtlCpuContextSwitches(uint32_t cpu_id);
+extern "C" uint64_t SchedCtlCpuStealPacked(uint32_t cpu_id);
+extern "C" uint64_t SchedCtlCpuPushPacked(uint32_t cpu_id);
+extern "C" uint64_t SchedCtlCpuQueuePacked(uint32_t cpu_id);
+extern "C" uint32_t KmodTraceHeldCount(void);
+extern "C" uint64_t SchedCtlTscPerMs(void);
+extern "C" int32_t SchedCtlTestIpi(uint32_t cpu_id);
+extern "C" void SchedCtlResetIpiLat(void);
 
 /* 内核最小 memcpy（klib/klib.h 提供，标准参数序）。这里只做本地声明，
    避免把 klib 巨型头引入 syscall 治理层。 */
@@ -49,11 +89,13 @@ extern uint64_t (*syscall_lists[KMOD_SYSCALL_MAX])(
 #define KMOD_SC_EAGAIN (-11)
 #define KMOD_SC_EINVAL (-22)
 #define KMOD_SC_EFAULT (-14)
+#define KMOD_SC_EPERM  (-1)
 #else
 #define KMOD_SC_ENOSYS (-ENOSYS)
 #define KMOD_SC_EAGAIN (-EAGAIN)
 #define KMOD_SC_EINVAL (-EINVAL)
 #define KMOD_SC_EFAULT (-EFAULT)
+#define KMOD_SC_EPERM  (-EPERM)
 #endif
 
 /* 内部错误码：用户缓冲不可写（不在 kmod ABI 错误码表里，仅本文件使用）。 */
@@ -243,6 +285,118 @@ uint64_t sc_probe_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     (void)a5;
     (void)frame;
     return KmodSyscallProbeValue();
+}
+
+/* 32: sched_ctl —— 运行时读取/设置进度反馈模式（0..63 保留区的调试槽，
+ * 不进 0..31 固定契约表，因此 KmodSyscallContractCount() 不变）。
+ *   a0 = 0: GET -> 已解析模式（0/1/2）
+ *   a0 = 1: SET(a1 = 0..3) -> 设置后的已解析模式
+ *   其它:  -EINVAL
+ * 宿主测试不链接调度器，返回 -ENOSYS。 */
+uint64_t sc_sched_ctl_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, void *frame)
+{
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    (void)frame;
+#ifdef __KERNEL_TEST_HOST__
+    (void)a0;
+    (void)a1;
+    return sc_err(KMOD_SC_ENOSYS);
+#else
+    if (a0 == 0ull)
+        return (uint64_t)(uint32_t)SchedCtlGet();
+    if (a0 == 1ull)
+        return (uint64_t)(uint32_t)SchedCtlSet((int32_t)a1);
+    if (a0 == 2ull)
+        return (uint64_t)(uint32_t)SchedCtlRaw();
+    if (a0 == 3ull)
+        return (uint64_t)SchedCtlPmuInfo();
+    if (a0 == 4ull)
+        return SchedCtlPreemptReq();
+    if (a0 == 5ull)
+        return SchedCtlPreemptFires();
+    if (a0 == 6ull)
+        return SchedCtlPreemptSelf();
+    if (a0 == 7ull)
+        return SchedCtlPreemptIpi();
+    if (a0 == 8ull)
+        return SchedCtlPreemptConsumed();
+    if (a0 == 9ull)
+        return SchedCtlPreemptTick();
+    if (a0 == 10ull)
+        return SchedCtlWakeLatCount();
+    if (a0 == 11ull)
+        return SchedCtlWakeLatSum();
+    if (a0 == 12ull)
+        return SchedCtlWakeLatMax();
+    if (a0 == 13ull)
+        return SchedCtlIpiLatCount();
+    if (a0 == 14ull)
+        return SchedCtlIpiLatSum();
+    if (a0 == 15ull)
+        return SchedCtlIpiLatMax();
+    if (a0 == 16ull) {
+        /* 诊断注入：只允许 trusted 进程（hw 自检） */
+        proc_t *p = Schedule::this_proc();
+        if (!p || !p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        return (uint64_t)(int64_t)SchedCtlTestIpi((uint32_t)a1);
+    }
+    if (a0 == 17ull)
+        return SchedCtlTscPerMs();
+    if (a0 == 18ull) {
+        proc_t *p = Schedule::this_proc();
+        if (!p || !p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        SchedCtlResetIpiLat();
+        return 0ull;
+    }
+    if (a0 == 19ull)
+        return SchedCtlTickGapCount();
+    if (a0 == 20ull)
+        return SchedCtlTickGapSum();
+    if (a0 == 21ull)
+        return SchedCtlTickGapMax();
+    if (a0 == 22ull) {
+        proc_t *p = Schedule::this_proc();
+        if (!p || !p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        SchedCtlResetTickGap();
+        return 0ull;
+    }
+    if (a0 == 23ull)
+        return SchedCtlSlowSyscallCount();
+    if (a0 == 24ull) {
+        /* 诊断：对无效 MSR 做 safe read/write，验证 #GP 修复生效 */
+        proc_t *p = Schedule::this_proc();
+        if (!p || !p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        return (uint64_t)SchedCtlTestMsrSafe();
+    }
+    if (a0 == 25ull)
+        return (uint64_t)KmodTraceHeldCount();
+    if (a0 == 26ull) {
+        /* PMU 真机自检：返回退休指令增量（0 = 不可用/不计数） */
+        proc_t *p = Schedule::this_proc();
+        if (!p || !p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        return SchedCtlPmuSelfTest();
+    }
+    if (a0 == 27ull)
+        return (uint64_t)SchedCtlPmuReadyBitmap();
+    if (a0 == 28ull)
+        return SchedCtlCpuContextSwitches((uint32_t)a1);
+    if (a0 == 29ull)
+        return SchedCtlCpuStealPacked((uint32_t)a1);
+    if (a0 == 30ull)
+        return SchedCtlCpuPushPacked((uint32_t)a1);
+    if (a0 == 31ull)
+        return SchedCtlCpuQueuePacked((uint32_t)a1);
+    return sc_err(KMOD_SC_EINVAL);
+#endif
 }
 
 /* ---- 字符串/记录快照辅助（不依赖 libc） ---- */
@@ -508,8 +662,10 @@ extern "C" int32_t KmodSyscallInit(void)
 
     g_slot_defaults[KMOD_SYSCALL_INFO] = sc_info_impl;
     g_slot_defaults[KMOD_SYSCALL_PROBE] = sc_probe_impl;
+    g_slot_defaults[KMOD_SYSCALL_SCHED_CTL] = sc_sched_ctl_impl;
     g_slots[KMOD_SYSCALL_INFO].fn = sc_info_impl;
     g_slots[KMOD_SYSCALL_PROBE].fn = sc_probe_impl;
+    g_slots[KMOD_SYSCALL_SCHED_CTL].fn = sc_sched_ctl_impl;
 
     g_governed_count = KMOD_SYSCALL_CORE_MAX +
                        (KMOD_SYSCALL_DYNAMIC_MAX - KMOD_SYSCALL_DYNAMIC_MIN +

@@ -22,10 +22,11 @@ says `v3 FIX`, that area really did break once and the fix is the third attempt.
 | [kernel-build.md](./kernel-build.md) | Build pipeline: Tier 0 + shared implementation library, 40 component .ko (`KMOD_COMPONENT_AS_KO`), 18 demo .ko, modules.saf packaging, `kernel.component.v1` exports, ISO layout, adding a component, verification gates | `Makefile`, `kernel/Makefile`, `res/scripts/make_modules_saf.py`, `kernel/include/kmod/` |
 | [lua-desktop.md](./lua-desktop.md) | Desktop-embedded Lua 5.4: the `wallpaper` framebuffer variable (addr/width/height/pitch plus draw methods) and `sky.set_window_style`, vendored Lua and freestanding libc additions, QEMU screenshot/serial gate | `programs/desktop/lua/`, `programs/desktop/lua_glue.cpp`, `programs/desktop/desktop.lua`, `lib/stdc/`, `tests/stdc/` |
 | [desktop-features.md](./desktop-features.md) | Setup installing the whole OS (SKYOS1/LZ4 package, mkdir syscall 22, `/mp/system` manifest), Settings and Lua themes, Notepad dialogs, WM z-order focus and minimise-keeps-maximise, child exit events (syscall 31), 64MB low-memory policy, AHCI/ext4 SMP fixes | `programs/installer/`, `programs/settings/`, `programs/notepad/`, `programs/desktop/`, `programs/PureDOOM/`, `lib/include/graphic/winstyle.h` |
-| [scheduler.md](./scheduler.md) | Deadline-keyed scheduling plus RIP rate feedback (it only changes slice length, not CPU share), load balancing | `kernel/src/arch/x86_64/schedule/` |
+| [scheduler.md](./scheduler.md) | EEVDF placement (START_DEBIT, ±2S lag, weighted virtual deadline, avg-cap budget), AUTO/RIP/PMU progress feedback, wakeup preemption and latency counters, timer rearm + HPET fine clock, tick-gap/slow-syscall and stall diagnostics, load balancing | `kernel/src/arch/x86_64/schedule/` |
+| [pmu.md](./pmu.md) | Architectural PMU: CPUID.0AH decode, fixed-counter programming, per-CPU lazy init, self-test/fallback, host decode test | `kernel/src/arch/x86_64/pmu/`, `tests/pmu/` |
 | [memory.md](./memory.md) | 4-level page tables, huge pages and CoW, SLUB kernel heap, per-CPU caches, batched TLB shootdown, W^X | `kernel/src/arch/x86_64/vmm/`, `kernel/src/mem/` |
 | [smp.md](./smp.md) | AP bring-up, per-CPU data segment, GS base, XSave, SMAP/SMEP | `kernel/modules/x86_64/smp/smp.cpp` |
-| [syscall.md](./syscall.md) | Non-POSIX syscall ABI reference (base numbers 0-16, 25 slots registered in total) | `kernel/include/arch/x86_64/schedule/syscalln.h` |
+| [syscall.md](./syscall.md) | Non-POSIX syscall ABI reference (base numbers 0-16, fixed contract 0..31 plus reserved debug slot 32) | `kernel/include/arch/x86_64/schedule/syscalln.h` |
 | [gui.md](./gui.md) | CPU-parallel software compositor (N-1 workers), window layers, cursor layer, SDF corners and shadows, known flaws | `programs/desktop/` |
 | [filesystems.md](./filesystems.md) | VFS / SAF / lwext4 / FAT, per-CPU file cache | `kernel/modules/common/fs/` |
 | [network.md](./network.md) | e1000 82574L driver and lwIP port (DHCP/ping/multi-core TX/statistics), port fix history and known boundaries | `kernel/modules/common/drivers/net/`, `kernel/include/lwip/` |
@@ -51,5 +52,6 @@ kernel needs", which leads to a few trade-offs that come up over and over:
   live in userspace. The kernel exposes shared frames, threads and sysinfo, and stops there.
 * Compositing is never blocked by a spinning client. A `for(;;)` loop in userspace doesn't stall the
   mouse or the screen, mostly because the cursor has its own layer and the compositor doesn't depend on
-  client progress. The scheduler's RIP feedback only changes slice length, nothing more (scheduler.md
+  client progress. The scheduler's execution-progress feedback (default AUTO: PMU when available,
+  otherwise off; RIP only when explicitly set) only changes slice length, nothing more (scheduler.md
   spells out what it does *not* do).

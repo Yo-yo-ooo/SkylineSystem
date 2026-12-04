@@ -4,8 +4,9 @@
 
 // 结构总览:
 //   公平层  每CPU运行队列 (deadline 排序 rb-tree + 子树最小 vruntime
-//           增广); vruntime/虚拟时钟/资格判定; lag 钳位
-//   粒度层  quantum = base × weight/1024 × fused_mult + adj
+//           增广); vruntime/虚拟时钟/资格判定; EEVDF 放置
+//           (START_DEBIT / 对称 lag 钳制 / 加权虚拟 deadline)
+//   粒度层  quantum = base × fused_mult + adj
 //   反馈层  四层闭环: 信号 (pagemap^ring 标签, TSC 执行期分母) /
 //           基线 (per-thread 慢 EWMA) / 控制 (快慢双通道 + 死区 +
 //           有符号修正) / 统计 (per-CPU 计数 + 振荡检测)
@@ -31,6 +32,7 @@
 #include <arch/x86_64/dosvm/dosvm_contract.h>
 
 #include <arch/x86_64/schedule/sched_internal.h>
+#include <arch/x86_64/pmu/pmu.h>
 /* B5：调度策略座位（Tier0 机制 + Tier1 策略）。仅读取座位/注册默认实现，
  * 不引入 kmod 的加载/治理逻辑——调度核心仍是 Tier0 内联代码。 */
 #include <kmod/kmod_internal.h>
@@ -175,6 +177,203 @@ static uint64_t sched_policy_eligibility_quantum(cpu_t *cpu, thread_t *t)
 }
 
 volatile bool need_resched_flags[MAX_CPU] = {false};
+
+/* 唤醒抢占观测: req = 满足"应抢占"条件并决定抢占的次数;
+ * self/ipi = 同核置位 / 跨核 IPI; fires = CheckPreempt 真正自中断的次数.
+ * 只增不减, 用户态经 sched_ctl op4..7 读取. */
+volatile uint64_t g_sched_preempt_req;
+volatile uint64_t g_sched_preempt_self;
+volatile uint64_t g_sched_preempt_ipi;
+volatile uint64_t g_sched_preempt_fires;
+volatile uint64_t g_sched_preempt_consumed;   /* Switch 入口消费 need_resched 的次数 */
+volatile uint64_t g_sched_preempt_tick;       /* PIT Tick 消费并 Yield 的次数 */
+
+/* 同核唤醒→被消费的延迟（TSC 周期）：请求时打点，Tick/CheckPreempt/
+ * Switch 消费时结算。用 delta 的中位数会太贵，这里给 count/sum/max，
+ * 用户态用 tsc_per_ms 换算成微秒。 */
+volatile uint64_t g_sched_preempt_req_tsc[MAX_CPU];
+volatile uint64_t g_sched_preempt_lat_count;
+volatile uint64_t g_sched_preempt_lat_sum;
+volatile uint64_t g_sched_preempt_lat_max;
+
+/* Schedule tick 间隔 (SCHED_VEC/IPI 相邻两次 Switch 入口的 TSC 差)：
+ * 用来发现"调度中断被关中断/长内核段拖住"的尾延迟。
+ * 按 CPU 分槽、本核只写自己的槽，避免 SMP 上原子操作在单条 cache line
+ * 上反复弹跳（实测过全局原子计数会把整机拖慢近 2x）。 */
+volatile uint64_t g_sched_tickgap_count[MAX_CPU];
+volatile uint64_t g_sched_tickgap_sum_us[MAX_CPU];
+volatile uint64_t g_sched_tickgap_max_us[MAX_CPU];
+volatile uint64_t g_sched_tickgap_last_tsc[MAX_CPU];
+volatile uint32_t g_sched_tickgap_logs;
+
+/* 最近 8 次 tick gap 的环形记录（不做日志，只在 stall 报告里打印），
+ * 用来判断心跳停滞前调度节拍是"逐渐变慢"还是"突然消失"。 */
+#define TICKGAP_RING 8u
+volatile uint64_t g_tickgap_ring_us[MAX_CPU][TICKGAP_RING];
+volatile uint64_t g_tickgap_ring_tsc[MAX_CPU][TICKGAP_RING];
+volatile uint32_t g_tickgap_ring_pos[MAX_CPU];
+
+void SchedDumpRecentTickGaps(uint32_t cpu_id)
+{
+    if (cpu_id >= MAX_CPU)
+        return;
+    uint32_t pos = g_tickgap_ring_pos[cpu_id] & (TICKGAP_RING - 1u);
+    kerrorln("  recent tick gaps (us @ tsc):");
+    bool any = false;
+    for (uint32_t k = 0; k < TICKGAP_RING; k++) {
+        uint32_t idx = (pos + k) & (TICKGAP_RING - 1u);
+        uint64_t us = g_tickgap_ring_us[cpu_id][idx];
+        if (us == 0)
+            continue;
+        any = true;
+        kerrorln("    [%u] %llu us @ %llx", k,
+                 (unsigned long long)us,
+                 (unsigned long long)g_tickgap_ring_tsc[cpu_id][idx]);
+    }
+    if (!any)
+        kerrorln("    (none recorded)");
+}
+
+/* 每 CPU 调度统计导出（sched_ctl op 28..30）。只读、无锁近似快照，
+ * 用于观察负载均衡/抢占是否真的在工作，以及调参前后对比。 */
+static inline cpu_t *sched_stat_cpu(uint32_t cpu_id)
+{
+    if (cpu_id >= MAX_CPU)
+        return nullptr;
+    return smp_cpu_list[cpu_id];
+}
+
+extern "C" uint64_t SchedCtlCpuContextSwitches(uint32_t cpu_id)
+{
+    cpu_t *c = sched_stat_cpu(cpu_id);
+    return c ? c->sched_stats.context_switches : 0ull;
+}
+
+extern "C" uint64_t SchedCtlCpuStealPacked(uint32_t cpu_id)
+{
+    cpu_t *c = sched_stat_cpu(cpu_id);
+    if (!c)
+        return 0ull;
+    return ((uint64_t)c->sched_stats.thread_steals << 32) |
+           (uint64_t)c->sched_stats.steal_attempts;
+}
+
+extern "C" uint64_t SchedCtlCpuPushPacked(uint32_t cpu_id)
+{
+    cpu_t *c = sched_stat_cpu(cpu_id);
+    if (!c)
+        return 0ull;
+    return ((uint64_t)c->sched_stats.push_success << 32) |
+           (uint64_t)c->sched_stats.try_pushes;
+}
+
+/* 每 CPU runqueue 状态：高 32 位 = thread_count (排队的 runnable)，
+ * bit0 = has_runnable_thread，bit1 = has_surplus (steal 的触发位)。
+ * 用来解释"为什么 steal 没发生"：has_surplus 都没置位时，
+ * steal 路径根本不会被尝试。 */
+extern "C" uint64_t SchedCtlCpuQueuePacked(uint32_t cpu_id)
+{
+    cpu_t *c = sched_stat_cpu(cpu_id);
+    if (!c)
+        return 0ull;
+    uint64_t flags = 0;
+    if (__atomic_load_n(&c->has_runnable_thread, __ATOMIC_ACQUIRE))
+        flags |= 1u;
+    if (__atomic_load_n(&c->has_surplus, __ATOMIC_ACQUIRE))
+        flags |= 2u;
+    return ((uint64_t)c->thread_count << 32) | flags;
+}
+
+
+static inline void sched_preempt_latency_account(uint32_t cpu_id)
+{
+    uint64_t start = g_sched_preempt_req_tsc[cpu_id];
+    if (unlikely(start == 0))
+        return;
+    g_sched_preempt_req_tsc[cpu_id] = 0;
+    uint64_t d = sced_rdtsc() - start;
+    __atomic_add_fetch(&g_sched_preempt_lat_count, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_sched_preempt_lat_sum, d, __ATOMIC_RELAXED);
+    uint64_t mx = g_sched_preempt_lat_max;
+    while (d > mx) {
+        if (__atomic_compare_exchange_n(&g_sched_preempt_lat_max, &mx, d,
+                                        false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+void SchedAccountPreemptLatency(uint32_t cpu_id)
+{
+    if (likely(cpu_id < MAX_CPU))
+        sched_preempt_latency_account(cpu_id);
+}
+
+/* 跨核抢占 IPI 延迟：发送前在目标 CPU 槽打点，目标第一次真正走到
+ * Switch 时结算。IPI 可能被目标上更早的 SCHED_VEC 合并，样本会偏小
+ * （按"下一次调度"计，仍是有效上界观测）。 */
+volatile uint64_t g_sched_ipi_sent_tsc[MAX_CPU];
+volatile uint32_t g_sched_ipi_pending[MAX_CPU];
+volatile uint64_t g_sched_ipi_lat_count;
+volatile uint64_t g_sched_ipi_lat_sum;
+volatile uint64_t g_sched_ipi_lat_max;
+
+void SchedAccountIpiLatency(uint32_t cpu_id)
+{
+    if (unlikely(cpu_id >= MAX_CPU))
+        return;
+    if (!__atomic_exchange_n(&g_sched_ipi_pending[cpu_id], 0u, __ATOMIC_ACQ_REL))
+        return;
+    uint64_t start = g_sched_ipi_sent_tsc[cpu_id];
+    if (unlikely(start == 0))
+        return;
+    uint64_t d = sced_rdtsc() - start;
+    __atomic_add_fetch(&g_sched_ipi_lat_count, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_sched_ipi_lat_sum, d, __ATOMIC_RELAXED);
+    uint64_t mx = g_sched_ipi_lat_max;
+    while (d > mx) {
+        if (__atomic_compare_exchange_n(&g_sched_ipi_lat_max, &mx, d,
+                                        false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+/* 诊断用：向指定 CPU 发一次 SCHED_VEC，走与真实跨核抢占相同的
+ * timestamp/pending 记账。受 sched_ctl op16 的 trusted 进程限制。 */
+extern "C" int32_t SchedCtlTestIpi(uint32_t cpu_id)
+{
+    if (cpu_id >= MAX_CPU || cpu_id > (uint32_t)smp_last_cpu)
+        return -22;
+    cpu_t *target = smp_cpu_list[cpu_id];
+    if (!target || dosvm_core_is_offline(cpu_id))
+        return -22;
+    g_sched_ipi_sent_tsc[cpu_id] = sced_rdtsc();
+    __atomic_store_n(&g_sched_ipi_pending[cpu_id], 1u, __ATOMIC_RELEASE);
+    LAPIC::IPI(target->lapic_id, SCHED_VEC);
+    return 0;
+}
+
+extern "C" void SchedCtlResetIpiLat(void)
+{
+    __atomic_store_n(&g_sched_ipi_lat_count, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sched_ipi_lat_sum, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sched_ipi_lat_max, 0ull, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < MAX_CPU; i++)
+        __atomic_store_n(&g_sched_ipi_pending[i], 0u, __ATOMIC_RELAXED);
+}
+
+/* 清 tick-gap 统计（启动期模块加载的长关中断会污染 max，桌面就绪后清一次） */
+extern "C" void SchedCtlResetTickGap(void)
+{
+    for (uint32_t i = 0; i < MAX_CPU; i++) {
+        g_sched_tickgap_count[i] = 0;
+        g_sched_tickgap_sum_us[i] = 0;
+        g_sched_tickgap_max_us[i] = 0;
+        g_sched_tickgap_last_tsc[i] = 0;
+    }
+    __atomic_store_n(&g_sched_tickgap_logs, 0u, __ATOMIC_RELAXED);
+}
 /* Set by an explicit Schedule::Yield(): unlike a timer tick, a voluntary
  * yield MUST hand the CPU to another runnable thread even when the runqueue
  * holds only that single contender (otherwise the lockless fast path keeps
@@ -236,6 +435,7 @@ void sched_idle() {
            base_quantum（最长 15ms）。没有睡眠者就保持 Switch 武装的量子。 */
         if (Schedule::TimerPending())
             LAPIC::Oneshot(SCHED_VEC, cpu->lapic_ticks);
+        stall_note_timer_armed();
         asm volatile("sti; hlt; cli" ::: "memory");
     }
 }
@@ -290,55 +490,65 @@ static inline thread_t* rb_to_thread(rb_node_t* node) {
     return container_of(node, thread_t, rb_node);
 }
 
-static inline void calibrate_and_set_deadline(thread_t *thread, cpu_t *cpu) {
-    /* EEVDF 对齐 (Linux place_entity / update_deadline):
-     * ① 唤醒放置按睡眠时保存的加权 lag: vruntime = avg - vlag/weight,
-     *    再钳制到 [avg-slice, avg+2*slice];
-     * ② deadline 保护: vruntime 未越过旧 deadline 时不延长 —— 实体在
-     *    用完自己 slice 的虚拟跨度前保持"最紧急"位置, 免被立即抢占。
-     * deadline 偏移 = virtual_slice (vruntime 单位): 本内核 slice 已按权重
-     * 缩放 (get_dynamic_quantum), 一次满 slice 的 vruntime 消耗恒为
-     * base_quantum → 与 Linux `ve + slice/w` 在各自单位下同构。 */
-    uint64_t virtual_slice = cpu->base_quantum;
-    uint64_t max_lag = virtual_slice;
-    uint64_t avg_vr = cpu->avg_vruntime;
+/* 有睡眠线程时把 LAPIC 重臂压到 1ms：否则 CPU 被长量子占着时，
+ * TimerTickWheels 要等整个量子才跑，Sleep(1~2ms) 被拖到 ~3.5ms。
+ * 试过"按最近到期精确重臂"和 1000Hz PIT，实测都更差（cursor 6.2ms /
+ * 2.0ms），所以这里用固定 1ms。 */
+static inline uint64_t sched_quantum_for_timers(uint64_t q) {
+    if (unlikely(q > 1 && Schedule::TimerPending()))
+        return 1;
+    return q;
+}
 
-    if (unlikely(thread->vlag != 0)) {
-        /* Linux place_entity: lag 钳制阈值按调度延迟尺度 (≈4×slice), 远宽于
-           单 slice —— 睡眠线程可积累更多 lag 信用, 唤醒后更早被选 */
-        uint64_t wake_lo = virtual_slice * 4;
-        uint64_t wake_hi = wake_lo * 2;
-        int64_t w = (int64_t)(likely(thread->weight) ? thread->weight : 1024);
-        /* 四舍五入: 短睡眠的小 lag 不被整除截断丢失 */
-        int64_t lag_vr = (thread->vlag >= 0) ? ((thread->vlag + w / 2) / w)
-                                             : -((-thread->vlag + w / 2) / w);
-        uint64_t target;
-        if (lag_vr >= 0) {
-            target = ((uint64_t)lag_vr > avg_vr) ? 0 : (avg_vr - (uint64_t)lag_vr);
-        } else {
-            target = avg_vr + (uint64_t)(-lag_vr);
-        }
-        uint64_t lo = (avg_vr > wake_lo) ? (avg_vr - wake_lo) : 0;
-        uint64_t hi = avg_vr + wake_hi;
-        if (target < lo) target = lo;
-        if (target > hi) target = hi;
-        thread->vruntime = target;
+static inline void calibrate_and_set_deadline(thread_t *thread, cpu_t *cpu) {
+    /* 完整 EEVDF (Linux place_entity / update_deadline):
+     * ① 虚拟 deadline = ve + slice/weight —— 权重缩放的是"虚拟"截止时间
+     *    (vruntime 单位), 不是墙钟 quantum。高权重线程 deadline 更近,
+     *    因而被更频繁选中, 份额 ∝ weight。旧实现的常数偏移会让按
+     *    deadline 排序退化成 vruntime 序 (CFS 行为), 已删除。
+     * ② 新实体 START_DEBIT: 从 avg + 一个虚拟 slice 起步, 不领信用。
+     * ③ 唤醒保留睡眠期间累计的 lag, 只做对称钳制 [-2S, +2S]; 不再把
+     *    vruntime 夹到平均值附近 (CFS sleeper fairness)。
+     * ④ 连续就绪实体把 lag 钳在 ±2S: 滞后侧防"信用"无限累积, 领先侧
+     *    防低权重线程跑过头后长期不 eligible (持锁线程被饿死会拖住
+     *    等它的核)。这是 place_entity 的 lag 边界, 不是 CFS 的
+     *    sleeper-fairness 夹取。
+     * ⑤ deadline 保护: vruntime 未越过旧 deadline 时不延长。 */
+    const uint64_t w = likely(thread->weight) ? thread->weight : 1024;
+    const uint64_t slice = cpu->base_quantum ? cpu->base_quantum : 1;
+    uint64_t vdeadline = (slice * 1024) / w;
+    if (unlikely(vdeadline == 0)) vdeadline = 1;
+    const uint64_t lag_bound = slice * 2;
+    const uint64_t avg_vr = cpu->avg_vruntime;
+
+    if (unlikely(thread->deadline == 0)) {
+        /* 新实体: START_DEBIT — 排到 avg 之后一个虚拟 slice */
+        thread->vruntime = avg_vr + vdeadline;
+        thread->vruntime_rem = 0;
+    } else if (unlikely(thread->vlag != 0)) {
+        /* 唤醒: 还原睡眠时保存的加权 lag, 只做对称钳制 */
+        int64_t lag_vr = thread->vlag / (int64_t)w;
+        if (lag_vr > (int64_t)lag_bound) lag_vr = (int64_t)lag_bound;
+        else if (lag_vr < -(int64_t)lag_bound) lag_vr = -(int64_t)lag_bound;
+        if (lag_vr >= 0)
+            thread->vruntime = (avg_vr > (uint64_t)lag_vr) ? avg_vr - (uint64_t)lag_vr : 0;
+        else
+            thread->vruntime = avg_vr + (uint64_t)(-lag_vr);
         thread->vruntime_rem = 0;
         thread->vlag = 0;
-    } else {
-        /* 新线程/未睡眠: 对称钳制 (原逻辑) */
-        uint64_t target_vr = (avg_vr > max_lag) ? (avg_vr - max_lag) : 0;
-        if (thread->vruntime < target_vr) {
-            thread->vruntime = target_vr;
-            thread->vruntime_rem = 0;
-        } else if (thread->vruntime > avg_vr + max_lag * 2) {
-            thread->vruntime = avg_vr + max_lag * 2;
-            thread->vruntime_rem = 0;
-        }
+    } else if (thread->vruntime + lag_bound < avg_vr) {
+        /* 连续就绪/迁移: 滞后侧削掉过量信用 */
+        thread->vruntime = avg_vr - lag_bound;
+        thread->vruntime_rem = 0;
+    } else if (thread->vruntime > avg_vr + lag_bound) {
+        /* 领先侧钳回: 低权重线程一个满 quantum 就可能越过 2S, 不钳回
+         * 会长期不 eligible — 持锁线程被饿死时, 等锁的核会停摆。 */
+        thread->vruntime = avg_vr + lag_bound;
+        thread->vruntime_rem = 0;
     }
 
     if (!(thread->deadline && (int64_t)(thread->vruntime - thread->deadline) < 0)) {
-        thread->deadline = thread->vruntime + virtual_slice;
+        thread->deadline = thread->vruntime + vdeadline;
     }
     thread->min_vruntime_subtree = thread->vruntime;
 }
@@ -678,6 +888,7 @@ namespace Schedule {
 
         void Switch(context_t *ctx) {
             LAPIC::StopTimer();
+            stall_note_timer_stop(1);
             cpu_t *cpu = this_cpu();
             /* 停滞看门狗: 每次调度入口推进本核心跳并检查其它核。
                心跳放在这里 (而不是中断入口) —— 只要本核还在被调度就说明
@@ -689,6 +900,35 @@ namespace Schedule {
                 LAPIC::EOI();
                 return;
             }
+
+            /* 调度 tick 间隔: 相邻两次 Switch 入口的 TSC 差。正常由量子/
+             * 1ms 重臂决定；若出现 20~150ms 的 gap，说明中断被关了很久，
+             * 定时器轮/光标线程的唤醒会被一起拖住。 */
+            {
+                uint64_t now_tsc = sced_rdtsc();
+                uint32_t cid = cpu->id;
+                uint64_t last_tsc = g_sched_tickgap_last_tsc[cid];
+                g_sched_tickgap_last_tsc[cid] = now_tsc;
+                uint64_t cpm = sched_tsc_per_ms();
+                if (last_tsc && cpm) {
+                    uint64_t gap_us = (now_tsc - last_tsc) * 1000ull / cpm;
+                    g_sched_tickgap_count[cid]++;
+                    g_sched_tickgap_sum_us[cid] += gap_us;
+                    if (gap_us > g_sched_tickgap_max_us[cid])
+                        g_sched_tickgap_max_us[cid] = gap_us;
+                    uint32_t rp = g_tickgap_ring_pos[cid] & (TICKGAP_RING - 1u);
+                    g_tickgap_ring_us[cid][rp] = gap_us;
+                    g_tickgap_ring_tsc[cid][rp] = now_tsc;
+                    g_tickgap_ring_pos[cid] = (rp + 1u) & (TICKGAP_RING - 1u);
+                    if (gap_us > 10000u) {
+                        uint32_t lg = __atomic_fetch_add(&g_sched_tickgap_logs, 1u,
+                                                         __ATOMIC_RELAXED);
+                        if (lg < 8u)
+                            kinfoln("[sched] tick gap cpu=%u %llu us",
+                                    (unsigned)cid, (unsigned long long)gap_us);
+                    }
+                }
+            }
             uint64_t rflags = irq_save();
 
             /* Early SMP bring-up window: an AP arms its first LAPIC tick and
@@ -699,6 +939,7 @@ namespace Schedule {
             if (unlikely(!cpu->idle_thread || !cpu->current_thread)) {
                 if (cpu->idle_thread) cpu->current_thread = cpu->idle_thread;
                 LAPIC::Oneshot(SCHED_VEC, sched_policy_base_quantum(cpu) * cpu->lapic_ticks);
+                stall_note_timer_armed();
                 LAPIC::EOI();
                 irq_restore(rflags);
                 return;
@@ -737,14 +978,20 @@ namespace Schedule {
                 if (likely(cpu->current_thread)) {
                     uint64_t q = sched_policy_dynamic_quantum(cpu, cpu->current_thread);
                     LAPIC::Oneshot(SCHED_VEC, q * cpu->lapic_ticks);
+                    stall_note_timer_armed();
                 }
                 LAPIC::EOI();
                 irq_restore(rflags);
                 return;
             }
 
+            /* 跨核抢占 IPI 已送到并真正进入调度：结算延迟 */
+            SchedAccountIpiLatency(cpu->id);
+
             if (unlikely(__atomic_load_n(&need_resched_flags[cpu->id], __ATOMIC_ACQUIRE))) {
                 __atomic_store_n(&need_resched_flags[cpu->id], false, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_sched_preempt_consumed, 1u, __ATOMIC_RELAXED);
+                sched_preempt_latency_account(cpu->id);
             }
 
             /* Voluntary yield? Consume the flag so the lockless fast path
@@ -886,6 +1133,10 @@ namespace Schedule {
 
             irq_restore(rflags);
 
+            /* 曾尝试把触发门槛从 >2 降到 >1（观测到 runq=2+has_surplus
+               但 push 从不尝试）：push 确实开始工作（idle 42 次），但一次
+               DOOM 压测出现持续 CPU0 心跳停滞（13 次 watchdog），风险
+               明显高于收益，已回退到保守的 >2。 */
             if (unlikely((cpu->tick_count & 0xFF) == 0) &&
                 likely(cpu->thread_count > 2)) {
                 TryPush(cpu);
@@ -905,7 +1156,9 @@ namespace Schedule {
                 if (likely(next_thread != cpu->idle_thread)) {
                     quantum = sched_policy_eligibility_quantum(cpu, next_thread);
                 }
+                quantum = sched_quantum_for_timers(quantum);
                 LAPIC::Oneshot(SCHED_VEC, quantum * cpu->lapic_ticks);
+                stall_note_timer_armed();
                 LAPIC::EOI();
                 irq_restore(rflags);
                 return;
@@ -946,6 +1199,12 @@ namespace Schedule {
              * 的路径, 都必要. rip_last_sample_ms 刻意不在此重置:
              * 离 CPU 时长必须进入老化计算. */
             next_thread->dispatch_rip = next_thread->ctx.rip;
+            /* PMU 进度信号快照：仅当反馈**实际**走 PMU 时读 MSR。
+               不能用 raw 模式比较：默认 AUTO(3) 在 PMU 可用时解析为
+               PMU，旧实现条件永假 → 快照不刷新，首个样本会把片外
+               指令数算进 progress。 */
+            if (unlikely(SchedFeedbackGetMode() == SCHED_FEEDBACK_PMU))
+                next_thread->pmu_dispatch_instr = PmuInstructions();
             next_thread->rip_signal_tag =
                 (uint64_t)next_thread->pagemap ^ (uint64_t)(next_thread->ctx.cs & 3);
             next_thread->rip_last_tsc = cur_tsc;
@@ -954,6 +1213,7 @@ namespace Schedule {
                     ? sched_policy_eligibility_quantum(cpu, next_thread)
                     : sched_policy_base_quantum(cpu);
 
+            quantum = sched_quantum_for_timers(quantum);
             LAPIC::Oneshot(SCHED_VEC, quantum * cpu->lapic_ticks);
             LAPIC::EOI();
             irq_restore(rflags);
@@ -982,7 +1242,17 @@ namespace Schedule {
         (void)ctx;
         cpu_t *cpu = this_cpu();
         if (unlikely(!cpu)) return;
-        if (unlikely(__atomic_load_n(&need_resched_flags[cpu->id], __ATOMIC_ACQUIRE)) && cpu->preempt_count == 0) {
+        if (unlikely(__atomic_load_n(&need_resched_flags[cpu->id], __ATOMIC_ACQUIRE)) &&
+            cpu->preempt_count == 0) {
+            /* 先清标志再自中断：SCHED_VEC 入口会再读一次标志，重复触发
+             * 没有意义；清掉后即使本次没切走，被唤醒线程仍在 runqueue，
+             * 下一个 tick 会选它。 */
+            __atomic_store_n(&need_resched_flags[cpu->id], false, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_sched_preempt_fires, 1u, __ATOMIC_RELAXED);
+            sched_preempt_latency_account(cpu->id);
+            static volatile uint32_t preempt_logs = 0;
+            if (__atomic_fetch_add(&preempt_logs, 1u, __ATOMIC_RELAXED) < 4u)
+                kinfoln("[sched] wakeup preempt on cpu %u", (unsigned)cpu->id);
             asm volatile("int %0" :: "i"(SCHED_VEC));
         }
     }
@@ -1000,6 +1270,9 @@ namespace Schedule {
 
         thread_t *curr = __atomic_load_n(&cpu->current_thread, __ATOMIC_ACQUIRE);
         if (unlikely(!curr || curr == cpu->idle_thread)) {
+            __atomic_add_fetch(&g_sched_preempt_ipi, 1u, __ATOMIC_RELAXED);
+            g_sched_ipi_sent_tsc[cpu->id] = sced_rdtsc();
+            __atomic_store_n(&g_sched_ipi_pending[cpu->id], 1u, __ATOMIC_RELEASE);
             LAPIC::IPI(cpu->lapic_id, SCHED_VEC);
             return;
         }
@@ -1020,9 +1293,15 @@ namespace Schedule {
             }
 
             cpu_t *cur_cpu = this_cpu();
+            __atomic_add_fetch(&g_sched_preempt_req, 1u, __ATOMIC_RELAXED);
             if (likely(cpu != cur_cpu)) {
+                __atomic_add_fetch(&g_sched_preempt_ipi, 1u, __ATOMIC_RELAXED);
+                g_sched_ipi_sent_tsc[cpu->id] = sced_rdtsc();
+                __atomic_store_n(&g_sched_ipi_pending[cpu->id], 1u, __ATOMIC_RELEASE);
                 LAPIC::IPI(cpu->lapic_id, SCHED_VEC);
             } else {
+                __atomic_add_fetch(&g_sched_preempt_self, 1u, __ATOMIC_RELAXED);
+                g_sched_preempt_req_tsc[cpu->id] = sced_rdtsc();
                 __atomic_store_n(&need_resched_flags[cpu->id], true, __ATOMIC_RELEASE);
             }
         }
@@ -1092,9 +1371,13 @@ namespace Schedule {
         cpu_t *yc = this_cpu();
         if (yc) __atomic_store_n(&yield_request_flags[yc->id], true, __ATOMIC_RELEASE);
         LAPIC::StopTimer();
+        stall_note_timer_stop(2);
         asm volatile("int %0" :: "i"(SCHED_VEC));
     }
-    void PAUSE() { LAPIC::StopTimer(); }
+    void PAUSE() {
+        LAPIC::StopTimer();
+        stall_note_timer_stop(3);
+    }
     void Resume() {
         cpu_t* cur_cpu = this_cpu();
         if (unlikely(!cur_cpu)) return;
@@ -1108,7 +1391,13 @@ namespace Schedule {
                 likely(!dosvm_core_is_offline(c->id)))
                 LAPIC::IPI(c->lapic_id, SCHED_VEC);
         }
-        if (likely(!dosvm_core_is_offline(cur_cpu->id)))
+        if (likely(!dosvm_core_is_offline(cur_cpu->id))) {
             LAPIC::IPI(cur_cpu->lapic_id, SCHED_VEC);
+            /* PAUSE() 停掉了本核 LAPIC timer；自 IPI 与 StopTimer 竞争或
+               被合并时可能丢失，导致该核从此没有 SCHED_VEC。补一次本地
+               重臂，保证 Resume 后节拍一定恢复。 */
+            LAPIC::Oneshot(SCHED_VEC, cur_cpu->lapic_ticks);
+            stall_note_timer_armed();
+        }
     }
 }

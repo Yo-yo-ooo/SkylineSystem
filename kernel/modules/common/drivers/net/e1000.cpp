@@ -52,6 +52,8 @@ static volatile uint32_t g_stat_tx_full = 0;     // 发送环满次数
 static volatile uint64_t g_stat_rx_burst_sum = 0;     // Σ 每轮轮询帧数
 static volatile uint64_t g_stat_rx_burst_calls = 0;  // 轮询次数
 static spinlock_t g_tx_lock = 0;                 // 多核 TX 串行化 (共享 bounce + TDT)
+static volatile uint32_t g_tx_lock_slow_logs;
+static volatile uint32_t g_rx_slow_logs;
 
 uint32_t DiagIRQCount() { return g_irq_count; }
 uint32_t DiagRXPkts() { return g_rx_pkts; }
@@ -137,6 +139,7 @@ static void rx_arm_advance(void) {
  * 返回非 0 = 消费方借走缓冲, 稍后调用 RecycleRx 归还。 */
 void PollRX(void) {
     if (!g_inited) return;
+    uint64_t rx_t0 = PIT::MonotonicMS();
     IrqSave guard_irq;
     uint32_t guard = 0;
     uint32_t burst = 0;   /* 单次轮询的帧数 (DPDK rx_burst 口径) */
@@ -166,6 +169,19 @@ void PollRX(void) {
     __atomic_add_fetch(&g_stat_rx_burst_sum, burst, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_stat_rx_burst_calls, 1, __ATOMIC_RELAXED);
     rx_arm_advance();
+    /* 关中断收包时长诊断: >5ms 说明回调/分配在 IRQ-off 下跑太久，
+       会直接拖住本核定时器（与掉帧/锁等待同源）。 */
+    {
+        uint64_t el = PIT::MonotonicMS() - rx_t0;
+        if (el > 5u) {
+            uint32_t lg = __atomic_fetch_add(&g_rx_slow_logs, 1u,
+                                             __ATOMIC_RELAXED);
+            if (lg < 8u)
+                kerrorln("[e1000] PollRX %llu ms burst=%u cpu=%u",
+                         (unsigned long long)el, (unsigned)burst,
+                         this_cpu() ? (unsigned)this_cpu()->id : 0u);
+        }
+    }
 }
 
 void RecycleRx(uint32_t idx) {
@@ -310,7 +326,28 @@ int32_t Send(const uint8_t *data, uint16_t len) {
 
     /* 多核 TX: 共享 bounce 缓冲与 TDT 软件尾, 自旋锁串行化
        (中断上下文不碰 TX, 无需关中断) */
+    /* 锁竞争诊断: 先观察忙锁 >20ms 打点（死锁时 spinlock_lock 永不返回，
+       只有这里能留下现场）；持锁超过 5ms 也记一笔。 */
+    uint64_t tx_ms0 = PIT::MonotonicMS();
+    uint32_t tx_spin = 0;
+    bool tx_logged = false;
+    while (__atomic_load_n((int32_t *)&g_tx_lock, __ATOMIC_RELAXED) != 0) {
+        __asm__ volatile("pause" ::: "memory");
+        if (((++tx_spin) & 0x3ffu) == 0u && !tx_logged) {
+            uint64_t el = PIT::MonotonicMS() - tx_ms0;
+            if (el > 20u) {
+                uint32_t lg = __atomic_fetch_add(&g_tx_lock_slow_logs, 1u,
+                                                 __ATOMIC_RELAXED);
+                if (lg < 8u)
+                    kerrorln("[e1000] tx lock spin %llu ms caller=%p",
+                             (unsigned long long)el,
+                             __builtin_return_address(0));
+                tx_logged = true;
+            }
+        }
+    }
     spinlock_lock(&g_tx_lock);
+    uint64_t tx_hold0 = PIT::MonotonicMS();
 
     uint32_t next = (g_tx_tail + 1) % E1000_TX_RING_LEN;
     if (next == rd(TDH)) { __atomic_add_fetch(&g_stat_tx_full, 1, __ATOMIC_RELAXED); spinlock_unlock(&g_tx_lock); return -1; }   // 环满
@@ -330,6 +367,16 @@ int32_t Send(const uint8_t *data, uint16_t len) {
     __atomic_add_fetch(&g_stat_tx_pkts, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_stat_tx_bytes, len, __ATOMIC_RELAXED);
     spinlock_unlock(&g_tx_lock);
+    {
+        uint64_t held = PIT::MonotonicMS() - tx_hold0;
+        if (held > 5u) {
+            uint32_t lg = __atomic_fetch_add(&g_tx_lock_slow_logs, 1u,
+                                             __ATOMIC_RELAXED);
+            if (lg < 8u)
+                kerrorln("[e1000] tx lock held %llu ms len=%u",
+                         (unsigned long long)held, (unsigned)len);
+        }
+    }
     return 0;
 }
 

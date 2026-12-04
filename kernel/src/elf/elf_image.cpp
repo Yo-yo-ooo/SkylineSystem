@@ -186,6 +186,10 @@ int kelf_read_file(const char *path, uint8_t **out_buf, uint64_t *out_len) {
            也不会被解析成"看起来合法"的 ELF 结构。 */
         _memset(buf, 0, want);
 
+        /* 曾尝试按 128KiB 分块并在块间 Schedule::Yield()（见 round 31）：
+           一次 DOOM 压测出现内核页错误 + 栈被破坏，风险高于收益，已回退。
+           load syscall 仍可能长时间关中断，后续需要在“不持有任何内核锁/
+           不在异常上下文”的位置做让出，而不是在通用 ELF 读取里。 */
         size_t got = 0;
         const int32_t rc = MP->FSOPS->read(fd, buf, (size_t)want, &got);
         MP->FSOPS->close(fd);

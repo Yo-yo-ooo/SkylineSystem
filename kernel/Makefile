@@ -313,8 +313,8 @@ ifeq ($(KARCH),x86_64)
 override OBJ += $(addprefix obj-$(KARCH)/,$(NASMFILES:.asm=.asm.o))
 override OBJ += $(addprefix obj-$(KARCH)/modules/,$(MOD_NASMFILES:.asm=.asm.o))
 endif
-override HEADER_DEPS := $(addprefix obj-$(KARCH)/,$(CFILES:.c=.c.d) $(ASFILES:.S=.S.d))
-override HEADER_DEPS += $(addprefix obj-$(KARCH)/modules/,$(MOD_CFILES:.c=.c.d) $(MOD_ASFILES:.S=.S.d))
+override HEADER_DEPS := $(addprefix obj-$(KARCH)/,$(CFILES:.c=.c.d) $(ASFILES:.S=.S.d) $(CPPFILES:.cpp=.cpp.d))
+override HEADER_DEPS += $(addprefix obj-$(KARCH)/modules/,$(MOD_CFILES:.c=.c.d) $(MOD_ASFILES:.S=.S.d) $(MOD_CPPFILES:.cpp=.cpp.d))
 
 # ==================== .kout 导出表：构建期生成，不写死源码 ====================
 # 组件 .ko 的未定义符号 = 内核必须通过 kernel.component.v1 导出的符号集合。

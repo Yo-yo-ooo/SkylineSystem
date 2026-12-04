@@ -12,6 +12,39 @@
 
 extern volatile bool IsPM5LVL;
 
+/* syscall_entry 先 cli：handler 期间 IF=0，长 syscall 会把定时器中断
+ * 一起挡掉。这里记录 >5ms 的慢 syscall，用来定位交互尾延迟来源。 */
+extern uint64_t sched_tsc_per_ms(void);
+static volatile uint64_t g_slow_syscall_count;
+static volatile uint32_t g_slow_syscall_logs;
+
+static inline uint64_t syscall_rdtsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void syscall_report_slow(uint64_t nr, uint64_t t0)
+{
+    uint64_t cpm = sched_tsc_per_ms();
+    if (!cpm)
+        return;
+    uint64_t us = (syscall_rdtsc() - t0) * 1000ull / cpm;
+    if (us <= 5000ull)
+        return;
+    __atomic_add_fetch(&g_slow_syscall_count, 1u, __ATOMIC_RELAXED);
+    uint32_t lg = __atomic_fetch_add(&g_slow_syscall_logs, 1u, __ATOMIC_RELAXED);
+    if (lg < 16u)
+        kinfoln("[syscall] slow nr=%llu %llu us",
+                (unsigned long long)nr, (unsigned long long)us);
+}
+
+extern "C" uint64_t SchedCtlSlowSyscallCount(void)
+{
+    return __atomic_load_n(&g_slow_syscall_count, __ATOMIC_RELAXED);
+}
+
 static uint64_t 
 SYSCALL_NULL(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,syscall_frame_t*){return NULL;}
 
@@ -40,10 +73,16 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
        看门狗看到的是上一次中断的老快照, 会把现场读成垃圾。 */
     stall_note_entry(frame->rip, frame->rsp, frame->rflags, 0, 1);
     stall_set_kernel_busy(1);
+    const uint64_t sys_nr = frame->rax;
+    const uint64_t sys_t0 = syscall_rdtsc();
 
     if (frame->rax >= 512 || syscall_lists[frame->rax] == nullptr) {
         stall_set_kernel_busy(0);
-        frame->rax = -ENOSYS; 
+        frame->rax = -ENOSYS;
+        syscall_report_slow(sys_nr, sys_t0);
+        /* 退出前消费同核唤醒抢占请求（mutex/timer 已把 need_resched
+         * 置位），否则要等下一个 timer tick 才切走。 */
+        Schedule::CheckPreempt(nullptr);
         return;
     }
 
@@ -74,6 +113,8 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
     if (__builtin_expect(func == (decltype(func))KmodSyscallSentinel(), 0)) {
         frame->rax = KmodSyscallEntry(frame);
         stall_set_kernel_busy(0);
+        syscall_report_slow(sys_nr, sys_t0);
+        Schedule::CheckPreempt(nullptr);
         return;
     }
     /* 返回值只写进**帧槽** —— user.asm 的收尾是从帧槽读回 %rax 交给用户态
@@ -82,6 +123,8 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
        这个 bug 的根源, 详见 docs/debug-hang-2026-10-11.md 第 11 节)。 */
     frame->rax = func(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9, frame);
     stall_set_kernel_busy(0);
+    syscall_report_slow(sys_nr, sys_t0);
+    Schedule::CheckPreempt(nullptr);
 
     //kinfoln("Syscall returned %ld", frame->rax);
 }

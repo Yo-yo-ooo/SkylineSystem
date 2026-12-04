@@ -748,6 +748,20 @@ static volatile int64_t g_mouse_pos;
    才启动)。 */
 static uint64_t g_cursor_tsc_per_ms = 3000000u;
 
+/* 光标 2ms 节拍的"迟到"统计（最终 t1 − due，含 yield 补时）。
+ * 单写者 = 光标线程，读侧用原子加载。 */
+static volatile uint64_t g_cursor_late_n;
+static volatile uint64_t g_cursor_late_sum;
+static volatile uint64_t g_cursor_late_max;
+/* sleep 返回时相对 due 的迟到（区分"定时器晚醒"与"yield 重新调度"） */
+static volatile uint64_t g_cursor_sleep_n;
+static volatile uint64_t g_cursor_sleep_sum;
+static volatile uint64_t g_cursor_sleep_max;
+/* 尾延迟事件计数: >20ms / >50ms，以及前 8 次带时间戳的日志 */
+static volatile uint64_t g_cursor_slow20;
+static volatile uint64_t g_cursor_slow50;
+static volatile uint32_t g_cursor_slow_logs;
+
 extern "C" void CursorThreadEntry() {
     {
         static const char m[] = "[desktop] cursor thread running\n";
@@ -810,7 +824,45 @@ extern "C" void CursorThreadEntry() {
             const uint64_t t0  = rdtsc64();
             const uint64_t due = t0 + tick;
             syscall(SYSCALL_SLEEP_MS, 2, 0, 0, 0, 0, 0);
+            const uint64_t t_wake = rdtsc64();
+            const uint64_t sl = (t_wake > due) ? (t_wake - due) : 0;
+            __atomic_add_fetch(&g_cursor_sleep_n, 1u, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_cursor_sleep_sum, sl, __ATOMIC_RELAXED);
+            uint64_t smx = __atomic_load_n(&g_cursor_sleep_max, __ATOMIC_RELAXED);
+            while (sl > smx) {
+                if (__atomic_compare_exchange_n(&g_cursor_sleep_max, &smx, sl,
+                                                false, __ATOMIC_RELAXED,
+                                                __ATOMIC_RELAXED))
+                    break;
+            }
             while (rdtsc64() < due) sys_yield();
+            const uint64_t t1 = rdtsc64();
+            const uint64_t late = (t1 > due) ? (t1 - due) : 0;
+            if (late > g_cursor_tsc_per_ms * 20u) {
+                __atomic_add_fetch(&g_cursor_slow20, 1u, __ATOMIC_RELAXED);
+                if (late > g_cursor_tsc_per_ms * 50u)
+                    __atomic_add_fetch(&g_cursor_slow50, 1u, __ATOMIC_RELAXED);
+                const uint32_t seen =
+                    __atomic_fetch_add(&g_cursor_slow_logs, 1u, __ATOMIC_RELAXED);
+                if (seen < 8u) {
+                    char lb[112];
+                    const int ln = snprintf(
+                        lb, sizeof(lb), "[cursor] late_us=%llu t_ms=%llu\n",
+                        (unsigned long long)(late * 1000ull / g_cursor_tsc_per_ms),
+                        (unsigned long long)(t1 / g_cursor_tsc_per_ms));
+                    if (ln > 0)
+                        syscall(SYS_DBGSOUT, (uint64_t)lb, (uint64_t)ln, 0, 0, 0, 0);
+                }
+            }
+            __atomic_add_fetch(&g_cursor_late_n, 1u, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_cursor_late_sum, late, __ATOMIC_RELAXED);
+            uint64_t mx = __atomic_load_n(&g_cursor_late_max, __ATOMIC_RELAXED);
+            while (late > mx) {
+                if (__atomic_compare_exchange_n(&g_cursor_late_max, &mx, late,
+                                                false, __ATOMIC_RELAXED,
+                                                __ATOMIC_RELAXED))
+                    break;
+            }
         }
     }
 }
@@ -1152,6 +1204,12 @@ int main(){
                           (unsigned long long)barH);
         if (pn > 0) syscall(SYS_DBGSOUT, (uint64_t)pm, (uint64_t)pn, 0, 0, 0, 0);
     }
+    /* 桌面就绪: 清掉启动期长关中断对 tick-gap 统计的污染；光标慢事件
+     * 也从此开始计数，只看稳定期尾延迟。 */
+    syscall(32, 22, 0, 0, 0, 0, 0);
+    g_cursor_slow20 = 0;
+    g_cursor_slow50 = 0;
+    g_cursor_slow_logs = 0;
     uint64_t pf_loops = 0, pf_last_report = 0;
 
     int32_t prev_x = -100;
@@ -1507,6 +1565,10 @@ int main(){
         if (mn > 0) syscall(SYS_DBGSOUT, (uint64_t)mm, (uint64_t)mn, 0, 0, 0, 0);
     }
     {
+        /* hint=0 (固定 CPU0)。试过 hint=UINT64_MAX 让内核按负载选核：
+         * DOOM 满载下 cursor 平均 2.2ms / 最大 140ms，比固定 CPU0 的
+         * 1.2ms / 150ms 更差，所以保留固定放置。尾延迟的根因在定时器
+         * 唤醒被长内核段/关中断段拖住，不是选核。 */
         const long cursor_rc = (long)sys_thread_launch((uint64_t)CursorThreadEntry, 0);
         char cm[96];
         const int cn = snprintf(cm, sizeof(cm),
@@ -1714,15 +1776,103 @@ int main(){
                 uint64_t cc, cn, bc, bn, lm;
                 comp_perf_take(&cc, &cn, &bc, &bn, &lm);
                 const uint64_t el_ms = (now - pf_last_report) / tsc_per_ms;
-                char pm[220];
+                char pm[900];
+                const long preq   = (long)syscall(32, 4, 0, 0, 0, 0, 0);
+                const long pfire  = (long)syscall(32, 5, 0, 0, 0, 0, 0);
+                const long pself  = (long)syscall(32, 6, 0, 0, 0, 0, 0);
+                const long pipi   = (long)syscall(32, 7, 0, 0, 0, 0, 0);
+                const long pcons  = (long)syscall(32, 8, 0, 0, 0, 0, 0);
+                const long ptick  = (long)syscall(32, 9, 0, 0, 0, 0, 0);
+                const long wcnt   = (long)syscall(32, 10, 0, 0, 0, 0, 0);
+                const long wsum   = (long)syscall(32, 11, 0, 0, 0, 0, 0);
+                const long wmax   = (long)syscall(32, 12, 0, 0, 0, 0, 0);
+                const long icnt   = (long)syscall(32, 13, 0, 0, 0, 0, 0);
+                const long isum   = (long)syscall(32, 14, 0, 0, 0, 0, 0);
+                const long imax   = (long)syscall(32, 15, 0, 0, 0, 0, 0);
+                const unsigned long long wavg_us =
+                    (wcnt > 0 && tsc_per_ms)
+                        ? (unsigned long long)((uint64_t)wsum / (uint64_t)wcnt) * 1000ull / tsc_per_ms
+                        : 0ull;
+                const unsigned long long wmax_us =
+                    (wmax > 0 && tsc_per_ms)
+                        ? (unsigned long long)wmax * 1000ull / tsc_per_ms
+                        : 0ull;
+                const unsigned long long iavg_us =
+                    (icnt > 0 && tsc_per_ms)
+                        ? (unsigned long long)((uint64_t)isum / (uint64_t)icnt) * 1000ull / tsc_per_ms
+                        : 0ull;
+                const unsigned long long imax_us =
+                    (imax > 0 && tsc_per_ms)
+                        ? (unsigned long long)imax * 1000ull / tsc_per_ms
+                        : 0ull;
+                const unsigned long long cln =
+                    __atomic_load_n(&g_cursor_late_n, __ATOMIC_RELAXED);
+                const unsigned long long cls =
+                    __atomic_load_n(&g_cursor_late_sum, __ATOMIC_RELAXED);
+                const unsigned long long clm =
+                    __atomic_load_n(&g_cursor_late_max, __ATOMIC_RELAXED);
+                const unsigned long long cavg_us =
+                    (cln > 0 && tsc_per_ms)
+                        ? (cls / cln) * 1000ull / tsc_per_ms
+                        : 0ull;
+                const unsigned long long cmax_us =
+                    (clm > 0 && tsc_per_ms)
+                        ? clm * 1000ull / tsc_per_ms
+                        : 0ull;
+                const unsigned long long csn =
+                    __atomic_load_n(&g_cursor_sleep_n, __ATOMIC_RELAXED);
+                const unsigned long long css =
+                    __atomic_load_n(&g_cursor_sleep_sum, __ATOMIC_RELAXED);
+                const unsigned long long csm =
+                    __atomic_load_n(&g_cursor_sleep_max, __ATOMIC_RELAXED);
+                const unsigned long long csavg_us =
+                    (csn > 0 && tsc_per_ms) ? (css / csn) * 1000ull / tsc_per_ms : 0ull;
+                const unsigned long long csmax_us =
+                    (csm > 0 && tsc_per_ms) ? csm * 1000ull / tsc_per_ms : 0ull;
+                const unsigned long long slow20 =
+                    __atomic_load_n(&g_cursor_slow20, __ATOMIC_RELAXED);
+                const unsigned long long slow50 =
+                    __atomic_load_n(&g_cursor_slow50, __ATOMIC_RELAXED);
+                const long tgc = (long)syscall(32, 19, 0, 0, 0, 0, 0);
+                const long tgs = (long)syscall(32, 20, 0, 0, 0, 0, 0);
+                const long tgm = (long)syscall(32, 21, 0, 0, 0, 0, 0);
+                const unsigned long long tgavg_us =
+                    (tgc > 0) ? (unsigned long long)(tgs / tgc) : 0ull;
+                const unsigned long long tgmax_us =
+                    (tgm > 0) ? (unsigned long long)tgm : 0ull;
+                const long ssc = (long)syscall(32, 23, 0, 0, 0, 0, 0);
+                unsigned long long sched_ctx = 0, sched_steal = 0, sched_steal_att = 0;
+                unsigned long long sched_push = 0, sched_push_att = 0;
+                unsigned long long runq[4] = {0, 0, 0, 0};
+                for (int sc = 0; sc < 4; sc++) {
+                    long sv = (long)syscall(32, 28, sc, 0, 0, 0, 0);
+                    if (sv > 0) sched_ctx += (unsigned long long)sv;
+                    sv = (long)syscall(32, 29, sc, 0, 0, 0, 0);
+                    if (sv > 0) {
+                        sched_steal += (unsigned long long)((unsigned long)sv >> 32);
+                        sched_steal_att += (unsigned long long)((unsigned long)sv & 0xFFFFFFFFu);
+                    }
+                    sv = (long)syscall(32, 30, sc, 0, 0, 0, 0);
+                    if (sv > 0) {
+                        sched_push += (unsigned long long)((unsigned long)sv >> 32);
+                        sched_push_att += (unsigned long long)((unsigned long)sv & 0xFFFFFFFFu);
+                    }
+                    sv = (long)syscall(32, 31, sc, 0, 0, 0, 0);
+                    if (sv > 0) runq[sc] = (unsigned long long)((unsigned long)sv >> 32);
+                }
                 int pn = snprintf(pm, sizeof(pm),
-                    "[perf] loops=%llu/s comp=%llu avg_us=%llu | cur=%llu avg_us=%llu lockfail=%llu\n",
+                    "[perf] loops=%llu/s comp=%llu avg_us=%llu | cur=%llu avg_us=%llu lockfail=%llu preempt=%ld/%ld/%ld/%ld/%ld/%ld wake=%llu/%llu ipi=%llu/%llu cursor=%llu/%llu csleep=%llu/%llu slow=%llu/%llu tgap=%llu/%llu sslow=%ld sched=%llu/%llu:%llu/%llu:%llu runq=%llu,%llu,%llu,%llu\n",
                     (unsigned long long)(el_ms ? pf_loops * 1000ull / el_ms : 0),
                     (unsigned long long)cn,
                     (unsigned long long)(cn ? (cc * 1000ull / tsc_per_ms) / cn : 0),
                     (unsigned long long)bn,
                     (unsigned long long)(bn ? (bc * 1000ull / tsc_per_ms) / bn : 0),
-                    (unsigned long long)lm);
+                    (unsigned long long)lm, preq, pfire, pself, pipi, pcons, ptick,
+                    wavg_us, wmax_us, iavg_us, imax_us, cavg_us, cmax_us,
+                    csavg_us, csmax_us, slow20, slow50, tgavg_us, tgmax_us, ssc,
+                    sched_ctx, sched_steal, sched_steal_att,
+                    sched_push, sched_push_att,
+                    runq[0], runq[1], runq[2], runq[3]);
                 if (pn > 0) syscall(SYS_DBGSOUT, (uint64_t)pm, (uint64_t)pn, 0, 0, 0, 0);
                 pf_loops = 0;
                 pf_last_report = now;

@@ -87,19 +87,19 @@ typedef struct thread_t {
     struct thread_t *zombie_next;
 
     /* ==== RIP 速率反馈 ====
-     * 排序: 7×u64 + 4 + 1 + 3 = 64B 连续块 — 每次采样写的字段挤在
-     * 1~2 个 cache line 内. 全部依赖零初始化 (memset 0): base/
-     * mult/tag 为 0 时由防御路径接管, 无需显式构造. Fork 整体
-     * memcpy 也安全: mult/基线继承父线程是合理初值, tag/tsc/
-     * dispatch_rip 在 dispatch 处重置, 陈旧值无影响.
-     * rip_last_sample_ms 刻意不在 dispatch 时重置 — 离 CPU 时长
-     * 必须进入老化计算. */
+     * 全部依赖零初始化 (memset 0): base/mult/tag 为 0 时由防御路径
+     * 接管, 无需显式构造. Fork 整体 memcpy 也安全: mult/基线继承
+     * 父线程是合理初值, tag/tsc/dispatch 快照在 dispatch 处重置,
+     * 陈旧值无影响. rip_last_sample_ms 刻意不在 dispatch 时重置 —
+     * 离 CPU 时长必须进入老化计算.
+     * pmu_dispatch_instr: PMU 退休指令数的 dispatch 快照 (模式 2)。 */
     uint64_t rip_base_self;       /* per-thread 慢基线 (1/64 EWMA); 0 = 未建 */
     uint64_t rip_mult_fast;       /* 快通道 1/4;  0 = 视作 1.0x */
     uint64_t rip_mult_slow;       /* 慢通道 1/16; 0 = 视作 1.0x */
     uint64_t rip_signal_tag;      /* pagemap ^ (cs&3); 0 = 未设置 → 首采样重臂 */
     uint64_t rip_last_tsc;        /* 上次采样 TSC (执行期分母基准) */
     uint64_t dispatch_rip;        /* 窗口起点 RIP 快照 (逐采样重臂) */
+    uint64_t pmu_dispatch_instr;  /* 窗口起点 PMU 退休指令快照 (模式 2) */
     uint64_t rip_last_sample_ms;  /* 上次采样时刻 (老化计时) */
     uint64_t rip_acc_progress;    /* 累加器: 窗口内 RIP 差分合计 */
     uint64_t rip_acc_ms;          /* 累加器: 窗口内自身执行时长合计 */
@@ -275,6 +275,9 @@ namespace Schedule{
     void WaitForThreadOffCpu(thread_t *thread);
     void KillThread(thread_t *thread);
     void TriggerPreempt(thread_t *woken_thread);
+    /* 在 syscall 返回用户态前调用：消费同核 need_resched，立刻自中断
+     * 进入调度器，而不是等下一个 timer tick。 */
+    void CheckPreempt(context_t *ctx);
 
     /* 子进程退出事件（固定 syscall 31 的内核侧消费者）：
        从**当前进程**的 child_ev ring 弹出一条 {pid, code}；返回 false = 空。

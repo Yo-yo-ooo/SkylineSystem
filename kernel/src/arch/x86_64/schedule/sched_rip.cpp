@@ -17,6 +17,191 @@
 #include <pdef.h>
 
 #include <arch/x86_64/schedule/sched_internal.h>
+#include <arch/x86_64/pmu/pmu.h>
+
+/* 默认 AUTO：PMU 可用（真机）就用退休指令，否则回退 **OFF（纯 EEVDF）**，
+ * 不用 RIP —— DOOM A/B 实测 RIP 对帧率没有可测收益（33.96 vs 33.84 FPS，
+ * 0.35%），模型里 p99 也只差 1 tick。RIP 仍可通过 SetMode(1) 显式启用。
+ * 不默认 OFF 的绝对说法：真机有 PMU 时用硬件信号比 RIP 更可靠。 */
+int32_t g_sched_feedback_mode = SCHED_FEEDBACK_AUTO;
+
+int32_t SchedFeedbackRawMode(void)
+{
+    return __atomic_load_n(&g_sched_feedback_mode, __ATOMIC_RELAXED);
+}
+
+int32_t SchedFeedbackGetMode(void)
+{
+    int32_t m = SchedFeedbackRawMode();
+    if (m == SCHED_FEEDBACK_AUTO)
+        return PmuAvailable() ? SCHED_FEEDBACK_PMU : SCHED_FEEDBACK_OFF;
+    /* 显式要求 PMU 但硬件没有：实际信号会走 RIP 分支，GET 如实
+     * 返回有效模式而不是谎报 2；raw 仍保留 2 供诊断。 */
+    if (m == SCHED_FEEDBACK_PMU && !PmuAvailable())
+        return SCHED_FEEDBACK_RIP;
+    return m;
+}
+
+void SchedFeedbackSetMode(int32_t mode)
+{
+    if (mode < SCHED_FEEDBACK_OFF || mode > SCHED_FEEDBACK_AUTO)
+        mode = SCHED_FEEDBACK_AUTO;
+    __atomic_store_n(&g_sched_feedback_mode, mode, __ATOMIC_RELEASE);
+}
+
+/* syscall 32 (sched_ctl) 的 Tier0 包装：只暴露已解析模式与设置入口. */
+extern "C" int32_t SchedCtlGet(void)
+{
+    return SchedFeedbackGetMode();
+}
+
+extern "C" int32_t SchedCtlSet(int32_t mode)
+{
+    int32_t before = SchedFeedbackGetMode();
+    SchedFeedbackSetMode(mode);
+    int32_t after = SchedFeedbackGetMode();
+    if (after != before)
+        kinfoln("[sched] feedback mode %d -> %d", (int)before, (int)after);
+    return after;
+}
+
+/* 原始存储值（可能是 AUTO=3），供用户态区分“自动”与“显式 off”。 */
+extern "C" int32_t SchedCtlRaw(void)
+{
+    return SchedFeedbackRawMode();
+}
+
+/* PMU 诊断位图：bit0 available, bit8..15 version, bit16..23 fixed 数,
+ * bit24..31 instructions-retired 支持位。不可用时返回 0。 */
+extern "C" uint32_t SchedCtlPmuInfo(void)
+{
+    const pmu_info_t *p = PmuGetInfo();
+    if (!p)
+        return 0u;
+    uint32_t v = (uint32_t)p->available |
+                 ((uint32_t)p->version << 8) |
+                 ((uint32_t)p->num_fixed << 16) |
+                 ((uint32_t)p->fixed_instr << 24);
+    if (p->advertised)
+        v |= (1u << 25);          /* CPUID 通过门控（真机排障用） */
+    if (p->self_test_failed)
+        v |= (1u << 26);          /* advertised 但计数器不计数 */
+    if (p->msr_faulted)
+        v |= (1u << 27);          /* MSR 访问触发 #GP，已被安全路径捕获 */
+    return v;
+}
+
+/* 唤醒抢占计数器（sched_ctl op 4..7），只读观测. */
+extern volatile uint64_t g_sched_preempt_req;
+extern volatile uint64_t g_sched_preempt_self;
+extern volatile uint64_t g_sched_preempt_ipi;
+extern volatile uint64_t g_sched_preempt_fires;
+extern volatile uint64_t g_sched_preempt_consumed;
+extern volatile uint64_t g_sched_preempt_tick;
+extern volatile uint64_t g_sched_preempt_lat_count;
+extern volatile uint64_t g_sched_preempt_lat_sum;
+extern volatile uint64_t g_sched_preempt_lat_max;
+extern volatile uint64_t g_sched_ipi_lat_count;
+extern volatile uint64_t g_sched_ipi_lat_sum;
+extern volatile uint64_t g_sched_ipi_lat_max;
+extern volatile uint64_t g_sched_tickgap_count[MAX_CPU];
+extern volatile uint64_t g_sched_tickgap_sum_us[MAX_CPU];
+extern volatile uint64_t g_sched_tickgap_max_us[MAX_CPU];
+
+extern "C" uint64_t SchedCtlPreemptReq(void)
+{
+    return __atomic_load_n(&g_sched_preempt_req, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlPreemptFires(void)
+{
+    return __atomic_load_n(&g_sched_preempt_fires, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlPreemptSelf(void)
+{
+    return __atomic_load_n(&g_sched_preempt_self, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlPreemptIpi(void)
+{
+    return __atomic_load_n(&g_sched_preempt_ipi, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlPreemptConsumed(void)
+{
+    return __atomic_load_n(&g_sched_preempt_consumed, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlPreemptTick(void)
+{
+    return __atomic_load_n(&g_sched_preempt_tick, __ATOMIC_RELAXED);
+}
+
+/* 同核唤醒→消费延迟（TSC 周期）：count / sum / max. */
+extern "C" uint64_t SchedCtlWakeLatCount(void)
+{
+    return __atomic_load_n(&g_sched_preempt_lat_count, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlWakeLatSum(void)
+{
+    return __atomic_load_n(&g_sched_preempt_lat_sum, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlWakeLatMax(void)
+{
+    return __atomic_load_n(&g_sched_preempt_lat_max, __ATOMIC_RELAXED);
+}
+
+/* 跨核 IPI 延迟（TSC 周期）：count / sum / max. */
+extern "C" uint64_t SchedCtlIpiLatCount(void)
+{
+    return __atomic_load_n(&g_sched_ipi_lat_count, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlIpiLatSum(void)
+{
+    return __atomic_load_n(&g_sched_ipi_lat_sum, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t SchedCtlIpiLatMax(void)
+{
+    return __atomic_load_n(&g_sched_ipi_lat_max, __ATOMIC_RELAXED);
+}
+
+/* 调度 tick 间隔（微秒）：count / sum / max，按 CPU 分槽后聚合。 */
+extern "C" uint64_t SchedCtlTickGapCount(void)
+{
+    uint64_t s = 0;
+    for (uint32_t i = 0; i < MAX_CPU; i++)
+        s += g_sched_tickgap_count[i];
+    return s;
+}
+
+extern "C" uint64_t SchedCtlTickGapSum(void)
+{
+    uint64_t s = 0;
+    for (uint32_t i = 0; i < MAX_CPU; i++)
+        s += g_sched_tickgap_sum_us[i];
+    return s;
+}
+
+extern "C" uint64_t SchedCtlTickGapMax(void)
+{
+    uint64_t m = 0;
+    for (uint32_t i = 0; i < MAX_CPU; i++) {
+        uint64_t v = g_sched_tickgap_max_us[i];
+        if (v > m) m = v;
+    }
+    return m;
+}
+
+/* TSC 每毫秒周期数（HPET 校准的强符号），供用户态把周期换成微秒。 */
+extern "C" uint64_t SchedCtlTscPerMs(void)
+{
+    return sched_tsc_per_ms();
+}
 
 /* ============================================================
  *  RIP 速率反馈 — 全部定点 Q10 (1.0x = 1024)
@@ -43,8 +228,8 @@
 #define RIP_OSC_HI  (RIPRATE_ONE >> 2)          /* |dev| 均值 > 25% → 慢模式 */
 #define RIP_OSC_LO  (RIPRATE_ONE >> 3)          /* < 12.5% → 恢复 (迟滞) */
 
-/* 短窗口防御. 阈值依据: 典型窗口 = base_quantum(∈[2,15]) × w/1024 ×
- * mult, weight-1024 常态 ~5ms — 门槛必须显著小于典型窗口, 否则会把
+/* 短窗口防御. 阈值依据: 典型窗口 = base_quantum(∈[2,15]) × mult,
+ * weight-1024 常态 ~5ms — 门槛必须显著小于典型窗口, 否则会把
  * 正常采样一并关掉; 3ms 下墙钟 ±1ms 量化误差 ≤ 33%. */
 #define RIP_MIN_SAMPLE_MS  3
 
@@ -145,8 +330,10 @@ uint64_t get_dynamic_quantum(cpu_t *cpu, thread_t *thread) {
     if (unlikely(thread->custom_quantum > 0)) {
         base = thread->custom_quantum;
     } else {
-        uint64_t weight = likely(thread->weight) ? thread->weight : 1024;
-        base = (cpu->base_quantum * weight) / 1024;
+        /* 完整 EEVDF: 墙钟 slice 固定 (base_quantum), 权重只缩放虚拟
+         * deadline (见 calibrate_and_set_deadline)。旧的 weight/1024
+         * 加权 slice 是 CFS 模型, 与加权 VD 叠加会双重计权, 已删除。 */
+        base = cpu->base_quantum;
     }
     uint64_t mf  = likely(thread->rip_mult_fast) ? thread->rip_mult_fast : RIPRATE_ONE;
     uint64_t msl = likely(thread->rip_mult_slow) ? thread->rip_mult_slow : RIPRATE_ONE;
@@ -179,9 +366,11 @@ uint64_t get_dynamic_quantum(cpu_t *cpu, thread_t *thread) {
 
 /* EEVDF 对齐: eligible 预算截断 —— 线程最多跑到 vruntime 追平 avg_vruntime
    (eligible 结束即 slice 结束)。RIP 拉长的量子不再让线程"跑过头"带负 lag
-   入睡(唤醒要等 avg 追平, 实测 144 tick 唤醒延迟的根因)。
-   模型验证: 公平性极差 0.0056%→0.0000%, 唤醒延迟 144→75 tick(-48%),
-   RIP 长量子造成的选取饥饿 70→5 次。 */
+   入睡(唤醒要等 avg 追平)。
+   为什么不是"跑到 deadline": 模型 A/B 显示 deadline 截断会让 RIP 反馈
+   改变份额(差 1.9%)、并把 p99 唤醒延迟从 48 拉到 63 tick —— 片长被
+   截短后线程可在同一 deadline 内被反复重选，反馈从"只改节奏"变成
+   "改份额"。avg 截断保持份额差 0.0000，故保留。 */
 uint64_t eligibility_capped_quantum(cpu_t *cpu, thread_t *t) {
     uint64_t q = get_dynamic_quantum(cpu, t);
     uint64_t w = likely(t->weight) ? t->weight : 1024;
@@ -233,6 +422,9 @@ void riprate_update(cpu_t *cpu, thread_t *thread,
                                   uint64_t wall_ms, uint64_t cur_tsc,
                                   uint64_t now_ms) {
     if (unlikely(!thread || thread == cpu->idle_thread)) return;
+    /* 模式 0 = 纯 EEVDF：不采样、不动量子。基线与 mult 保持零值，
+     * get_dynamic_quantum 的零值防御视作 1.0x。 */
+    if (likely(SchedFeedbackGetMode() == SCHED_FEEDBACK_OFF)) return;
 
     rip_stats_ctx *st = &rip_stats[cpu->id];
 
@@ -245,6 +437,7 @@ void riprate_update(cpu_t *cpu, thread_t *thread,
     if (unlikely(thread->rip_signal_tag == 0 || thread->rip_signal_tag != tag)) {
         thread->rip_signal_tag = tag;
         thread->dispatch_rip = rip_now;        /* 窗口重臂, 不采样 */
+        thread->pmu_dispatch_instr = PmuInstructions();
         thread->rip_last_tsc = cur_tsc;
         thread->rip_last_sample_ms = now_ms;
         st->tag_invalid++;
@@ -321,9 +514,35 @@ void riprate_update(cpu_t *cpu, thread_t *thread,
         /* exec_ms == 0: 亚毫秒窗口 → 墙钟兜底 */
     }
 
-    /* ---- 3) RIP 差分 (逐点重臂) ---- */
-    uint64_t progress = rip_now - thread->dispatch_rip;
-    thread->dispatch_rip = rip_now;
+    /* ---- 3) 进度差分 (逐点重臂) ----
+     * 模式 2: PMU 退休指令数（每逻辑 CPU 的 IA32_FIXED_CTR0）。同一
+     * slice 内线程不会迁移，快照与读取必在同一计数器上。PMU 不可用时
+     * 回退 RIP。模式 1: 旧的 RIP 差分。 */
+    uint64_t progress;
+    if (SchedFeedbackGetMode() == SCHED_FEEDBACK_PMU && PmuAvailable()) {
+        uint64_t instr = PmuInstructions();
+        if (unlikely(thread->pmu_dispatch_instr == 0)) {
+            /* 刚切到 PMU 或该线程首片：快照尚未建立。若直接差分，
+             * 会把"从 0 到当前计数"的整段历史算成本片进度。只重臂。 */
+            thread->pmu_dispatch_instr = instr;
+            thread->dispatch_rip = rip_now;
+            return;
+        }
+        const pmu_info_t *pi = PmuGetInfo();
+        uint8_t width = (pi && pi->fixed_width) ? pi->fixed_width : PMU_CTR_BITS;
+        uint64_t delta = pmu_delta_w(thread->pmu_dispatch_instr, instr, width);
+        thread->pmu_dispatch_instr = instr;
+        thread->dispatch_rip = rip_now;        /* 保持 RIP 回退窗口可用 */
+        if (unlikely(!pmu_delta_sane(delta))) {
+            /* 计数器回绕/复位/虚拟化迁移造成的巨值：丢弃本样本 */
+            st->outliers++;
+            return;
+        }
+        progress = delta;
+    } else {
+        progress = rip_now - thread->dispatch_rip;
+        thread->dispatch_rip = rip_now;
+    }
     /* 回绕/异常防御: 紧回跳循环的 RIP 倒退 → 无符号回绕成巨值,
      * 该样本丢弃 (窗口已重臂, 不污染下一次) */
     if (unlikely(progress > (1ULL << 44))) { st->outliers++; return; }

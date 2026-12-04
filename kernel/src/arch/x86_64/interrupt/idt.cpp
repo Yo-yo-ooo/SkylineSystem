@@ -22,6 +22,14 @@ interrupt_handler_t handlers[256];
 
 extern volatile const char* isr_errors[32];
 
+/* PMU 异常安全 MSR 的 #GP 修复点（标签定义在 pmu.cpp 的 asm stub 里）。
+   只有 RIP 恰好落在这些标签上才改写返回地址，其余 #GP 保持原逻辑。 */
+extern "C" void pmu_msr_rd_fault_label(void);
+extern "C" void pmu_msr_rd_resume_label(void);
+extern "C" void pmu_msr_wr_fault_label(void);
+extern "C" void pmu_msr_wr_resume_label(void);
+extern volatile uint32_t g_pmu_msr_fault_flag[];
+
 void idt_set_entry(uint16_t vector, void *isr, uint8_t flags);
 
 void idt_init() {
@@ -216,6 +224,22 @@ extern "C" void idt_exception_handler(context_t *ctx) {
         kerrorln("Program exited abnormally (Missing exit syscall?). PID: %d, RIP: 0x%p",
                  Schedule::this_proc() ? Schedule::this_proc()->id : -1, ctx->rip);
         Schedule::Exit(0);
+    }
+
+    /* PMU 安全 MSR：无效 MSR 的 #GP 在这里被消费，RIP 跳到 resume 标签，
+       由调用者读 fault flag 判失败 —— 不允许把整机 hcf 掉。 */
+    if (ctx->int_no == 13) {
+        uint64_t fault_rd = (uint64_t)(uintptr_t)&pmu_msr_rd_fault_label;
+        uint64_t fault_wr = (uint64_t)(uintptr_t)&pmu_msr_wr_fault_label;
+        if (ctx->rip == fault_rd || ctx->rip == fault_wr) {
+            if (cpu && cpu->id < MAX_CPU)
+                g_pmu_msr_fault_flag[cpu->id] = 1u;
+            ctx->rip = (ctx->rip == fault_rd)
+                           ? (uint64_t)(uintptr_t)&pmu_msr_rd_resume_label
+                           : (uint64_t)(uintptr_t)&pmu_msr_wr_resume_label;
+            if (cpu) cpu->preempt_count--;
+            return;
+        }
     }
 
     if (from_user) {

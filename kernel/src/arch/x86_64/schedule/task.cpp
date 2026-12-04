@@ -7,6 +7,7 @@
 #include <arch/x86_64/smp/smp.h>
 #include <arch/x86_64/vmm/vmm.h>
 #include <arch/x86_64/simd/simd.h>
+#include <klib/stallwatch.h>
 #include <klib/algorithm/queue.h>
 #include <klib/algorithm/art.h>
 #include <atomic/atomic.h>
@@ -687,6 +688,7 @@ namespace Schedule {
 
     void Exit(int32_t code) {
         asm volatile("cli"); LAPIC::StopTimer();
+        stall_note_timer_stop(5);
         /* 抢占计数在**线程死亡**时必须作废。
            preempt_count 是每核计数器, 而异常入口是 "++ → 处理 → --" 配对;
            一旦处理路径直接走向 Exit (用户态崩溃回收), 那份 ++ 就再也没人

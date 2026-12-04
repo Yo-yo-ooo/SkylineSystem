@@ -100,7 +100,7 @@ extern "C" void spinlock_lock(spinlock_t* l) {
 }
 
 extern "C" void spinlock_unlock(spinlock_t* l) {
-    stall_note_lock_released();
+    stall_note_lock_released((uint64_t)l);
     atomic_store_4(l,0,ATOMIC_RELEASE);
 }
 

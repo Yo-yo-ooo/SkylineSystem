@@ -14,6 +14,10 @@ volatile uint64_t g_stall_magic = 0x5354414C4C574154ULL;   /* "STALLWAT" */
 
 struct cpu_t;                 /* 前向声明, 定义来自上面的 smp.h */
 extern "C" cpu_t *this_cpu();
+/* 调度层提供的最近 tick-gap 环形记录 (定义在 sched.cpp) */
+void SchedDumpRecentTickGaps(uint32_t cpu_id);
+/* kmod 层提供的当前持锁者追踪 (定义在 platform_kernel.cpp) */
+extern "C" void KmodTraceDumpHeldLocks(void);
 
 uint32_t stall_cpu_index(void) {
     cpu_t *cpu = this_cpu();
@@ -33,8 +37,7 @@ uint32_t stall_cpu_index(void) {
 /* 槽位新鲜度: 超过这个时间没更新的槽位, 其持锁/等锁字段都是老快照, 不采信 */
 #define STALL_FRESH_MS   2000
 
-static uint32_t g_watch_started = 0;
-static uint64_t g_watch_t0_ms    = 0;
+static uint32_t g_watch_started = 0;static uint64_t g_watch_t0_ms    = 0;
 static uint64_t g_watch_last_ms  = 0;
 static uint64_t g_watch_seq[STALL_SLOTS];
 static uint64_t g_watch_slot_ms[STALL_SLOTS];   /* 该槽位最后一次更新时刻 */
@@ -49,6 +52,13 @@ static inline uint64_t now_ms(void) {
     uint64_t tsc = ((uint64_t)hi << 32) | lo;
     /* TSC 频率未知时用 3GHz 近似 —— 只用于限流, 不影响判定语义 */
     return tsc / 3000000ULL;
+}
+
+/* 报告路径先取一个 tsc 再遍历槽位; 期间别的核可能刚好加锁, 使
+ * held_since > tsc。无符号减法会得到 2^64-ε 的"持锁 580 年"假象,
+ * 这里统一把未来时间戳钳成 0。 */
+static inline uint64_t tsc_age(uint64_t now, uint64_t since) {
+    return (since != 0 && now > since) ? (now - since) : 0;
 }
 
 /* 判定一个值是否像内核代码地址 (用于从栈里捞返回地址) */
@@ -73,6 +83,23 @@ static void dump_stack_heuristic(uint64_t rsp) {
     if (!printed) kerrorln("    (no kernel return addresses found)");
 }
 
+/* 在整机的持锁栈里找某把锁的持有者 (返回 CPU 下标, 找不到 -1) */
+static int find_lock_owner(uint64_t lock, uint32_t *depth_out) {
+    if (!lock) return -1;
+    for (uint32_t i = 0; i < STALL_SLOTS; i++) {
+        stall_slot_t *s = (stall_slot_t *)&g_stall_slots[i];
+        if (s->seq == 0) continue;
+        uint32_t d = s->held_depth;
+        for (uint32_t k = 0; k < d && k < STALL_LOCK_DEPTH; k++) {
+            if (s->held_lock[k] == lock) {
+                if (depth_out) *depth_out = k;
+                return (int)i;
+            }
+        }
+    }
+    return -1;
+}
+
 /* 单个核的现场 */
 static void dump_one_cpu(uint32_t i, stall_slot_t *s) {
     kerrorln("  last entry : rip=%p rsp=%p rflags=%p vec=%llu %s",
@@ -80,9 +107,25 @@ static void dump_one_cpu(uint32_t i, stall_slot_t *s) {
              (unsigned long long)s->int_no,
              s->is_syscall ? "(syscall)" : "(interrupt/exception)");
     kerrorln("  interrupts : %s", (s->rflags & 0x200) ? "ENABLED" : "DISABLED");
+    kerrorln("  LAPIC timer: %s%s", s->timer_armed ? "armed" : "STOPPED",
+             s->timer_armed ? "" : " (last stop site code below)");
+    if (!s->timer_armed)
+        kerrorln("  timer site : %llu", (unsigned long long)s->timer_site);
+    SchedDumpRecentTickGaps(i);
     if (s->wait_lock) {
         kerrorln("  waiting on : lock=%p (acquired at %p)",
                  (void *)s->wait_lock, (void *)s->wait_site);
+        uint32_t depth = 0;
+        int owner = find_lock_owner(s->wait_lock, &depth);
+        if (owner == (int)i) {
+            kerrorln("  owner      : this CPU (nested/self deadlock), held-depth %u",
+                     (unsigned)depth);
+        } else if (owner >= 0) {
+            kerrorln("  owner      : CPU %d, held-depth %u", owner, (unsigned)depth);
+        } else {
+            kerrorln("  owner      : not tracked in any held-lock stack "
+                     "(leaked, or acquired through an untracked path)");
+        }
     } else if (s->held_since) {
         kerrorln("  holding    : lock acquired at %p", (void *)s->holder_rip);
     } else {
@@ -100,18 +143,24 @@ static void dump_one_cpu(uint32_t i, stall_slot_t *s) {
 static void dump_all_cpus(uint32_t focus) {
     uint64_t tsc = stall_tsc();
     (void)focus;
+    KmodTraceDumpHeldLocks();
     for (uint32_t i = 0; i < STALL_SLOTS; i++) {
         stall_slot_t *s = (stall_slot_t *)&g_stall_slots[i];
         if (s->seq == 0) continue;
         kerrorln("  --- CPU %u ---", i);
-        if (s->held_since)
+        for (uint32_t k = 0; k < s->held_depth && k < STALL_LOCK_DEPTH; k++) {
+            kerrorln("  holds[%u]   : lock %p site %p for %llu TSC ticks",
+                     k, (void *)s->held_lock[k], (void *)s->held_site[k],
+                     (unsigned long long)tsc_age(tsc, s->held_tsc[k]));
+        }
+        if (!s->held_depth && s->held_since)
             kerrorln("  holds      : site %p for %llu TSC ticks",
                      (void *)s->holder_rip,
-                     (unsigned long long)(tsc - s->held_since));
+                     (unsigned long long)tsc_age(tsc, s->held_since));
         if (s->wait_since)
             kerrorln("  waits for  : lock %p (site %p) for %llu TSC ticks",
                      (void *)s->wait_lock, (void *)s->wait_site,
-                     (unsigned long long)(tsc - s->wait_since));
+                     (unsigned long long)tsc_age(tsc, s->wait_since));
         dump_one_cpu(i, s);
     }
     kerrorln("================================================================");
@@ -119,13 +168,20 @@ static void dump_all_cpus(uint32_t focus) {
 
 /* 是否有别的核正卡在某把锁上 (等锁记录新鲜且确实在等) —— 配合"持锁太久"
    判据用: 没人等的长临界区不值得报警。 */
-static bool anyone_waiting_for(uint32_t holder) {
+static bool anyone_waiting_for(uint32_t holder, uint64_t tsc) {
     for (uint32_t i = 0; i < STALL_SLOTS; i++) {
         if (i == holder) continue;
         stall_slot_t *s = (stall_slot_t *)&g_stall_slots[i];
         if (s->seq == 0 || !s->wait_since) continue;
         if (g_watch_slot_ms[i] == 0) continue;
-        if (s->holder == holder) return true;
+        if (s->holder != holder) continue;
+        /* 只认真实等了一会儿的 waiter：刚进入 spin 的 CPU 也会把
+           wait_since 置位，旧逻辑会让"持锁 1s + 任意新 waiter"立刻
+           报警，10 分钟 DOOM 压测里因此出现 4 次误报（系统实际在跑，
+           DOOM 完成 38016 帧无 panic）。 */
+        if (tsc_age(tsc, s->wait_since) < STALL_LOCK_TSC_LIMIT / 4)
+            continue;
+        return true;
     }
     return false;
 }
@@ -170,22 +226,22 @@ void stall_watch_tick(void) {
         }
         if (now - g_watch_slot_ms[i] > STALL_FRESH_MS) continue;  /* 老快照 */
 
-        if (s->held_since && tsc - s->held_since > STALL_LOCK_TSC_LIMIT) {
+        if (s->held_since && tsc_age(tsc, s->held_since) > STALL_LOCK_TSC_LIMIT) {
             /* 持锁太久: 只有当**有别的核正在等这把锁**时才算真问题 ——
                否则只是某段长临界区, 报出来反而误导。 */
-            if (!anyone_waiting_for(i)) continue;
+            if (!anyone_waiting_for(i, tsc)) continue;
             g_watch_last_report = now;
             g_watch_reports++;
             kerrorln("");
             kerrorln("========== LOCK STALL WATCHDOG: CPU %u has held a lock "
                      "for %llu TSC ticks (acquired at site %p) while another "
                      "CPU waits ==========",
-                     i, (unsigned long long)(tsc - s->held_since),
+                     i, (unsigned long long)tsc_age(tsc, s->held_since),
                      (void *)s->holder_rip);
             dump_all_cpus(i);
             return;
         }
-        if (s->wait_since && tsc - s->wait_since > STALL_LOCK_TSC_LIMIT) {
+        if (s->wait_since && tsc_age(tsc, s->wait_since) > STALL_LOCK_TSC_LIMIT) {
             /* 等锁太久: 必须能指出这把锁被谁持着, 且那个核的槽位也是新鲜的
                (否则是启动早期/长期不进中断留下的老快照, 不报)。 */
             uint64_t h = s->holder;
@@ -202,9 +258,9 @@ void stall_watch_tick(void) {
                      "for lock %p (site %p) for %llu TSC ticks; CPU %llu has "
                      "held it for %llu ticks (site %p) ==========",
                      i, (void *)s->wait_lock, (void *)s->wait_site,
-                     (unsigned long long)(tsc - s->wait_since),
+                     (unsigned long long)tsc_age(tsc, s->wait_since),
                      (unsigned long long)h,
-                     (unsigned long long)(tsc - hs->held_since),
+                     (unsigned long long)tsc_age(tsc, hs->held_since),
                      (void *)hs->holder_rip);
             dump_all_cpus(i);
             return;
@@ -241,13 +297,13 @@ void stall_watch_tick(void) {
         g_watch_last_report = now;
         g_watch_reports++;
 
-        stall_slot_t *s = (stall_slot_t *)&g_stall_slots[i];
         kerrorln("");
         kerrorln("========== STALL WATCHDOG: CPU %u has not run for %llu ms "
                  "(reported by CPU %u) ==========",
                  i, (unsigned long long)(now - g_watch_stale_since[i]), me);
-        dump_one_cpu(i, s);
-        kerrorln("================================================================");
+        /* 心跳停滞时把整机现场都打出来: 只看一个核拼不出锁环。
+         * dump_all_cpus 会逐核打印"持锁 site / 等锁 site"。 */
+        dump_all_cpus(i);
     }
 }
 

@@ -8,6 +8,23 @@
 #include <atomic/atomic.h>
 
 /* ============================================================
+ *  进度反馈模式（不是公平层，只影响抢占节奏）
+ *    0 = 关闭：纯 EEVDF，量子恒为 base（实验）
+ *    1 = RIP 差分：默认回退
+ *    2 = PMU：退休指令数（IA32_FIXED_CTR0）
+ *    3 = AUTO：PMU 可用则 2，否则 0（默认）
+ *  显式 Set 0/1/2 会覆盖 AUTO；3 恢复自动。
+ * ============================================================ */
+#define SCHED_FEEDBACK_OFF 0
+#define SCHED_FEEDBACK_RIP 1
+#define SCHED_FEEDBACK_PMU 2
+#define SCHED_FEEDBACK_AUTO 3
+extern int32_t g_sched_feedback_mode;
+int32_t SchedFeedbackGetMode(void);   /* 已解析: AUTO -> PMU/RIP */
+int32_t SchedFeedbackRawMode(void);   /* 存储值, 可能是 AUTO */
+void SchedFeedbackSetMode(int32_t mode);
+
+/* ============================================================
  *  RIP 速率反馈 — 全部定点 Q10 (1.0x = 1024)
  * ============================================================ */
 #define RIPRATE_FRAC_BITS  10
@@ -29,8 +46,8 @@
 #define RIP_OSC_HI  (RIPRATE_ONE >> 2)          /* |dev| 均值 > 25% → 慢模式 */
 #define RIP_OSC_LO  (RIPRATE_ONE >> 3)          /* < 12.5% → 恢复 (迟滞) */
 
-/* 短窗口防御. 阈值依据: 典型窗口 = base_quantum(∈[2,15]) × w/1024 ×
- * mult, weight-1024 常态 ~5ms — 门槛必须显著小于典型窗口, 否则会把
+/* 短窗口防御. 阈值依据: 典型窗口 = base_quantum(∈[2,15]) × mult,
+ * weight-1024 常态 ~5ms — 门槛必须显著小于典型窗口, 否则会把
  * 正常采样一并关掉; 3ms 下墙钟 ±1ms 量化误差 ≤ 33%. */
 #define RIP_MIN_SAMPLE_MS  3
 
@@ -100,6 +117,11 @@ uint64_t    get_dynamic_quantum(cpu_t *cpu, thread_t *thread);
 uint64_t    eligibility_capped_quantum(cpu_t *cpu, thread_t *t);
 void        riprate_update(cpu_t *cpu, thread_t *thread, uint64_t rip, uint64_t cs,
                            uint64_t last_slice_ms, uint64_t cur_tsc, uint64_t now_ms);
+
+/* 同核 need_resched 的延迟结算 (Tick/CheckPreempt/Switch 消费时调用) */
+void SchedAccountPreemptLatency(uint32_t cpu_id);
+/* 跨核抢占 IPI 的延迟结算 (目标 Switch 入口调用) */
+void SchedAccountIpiLatency(uint32_t cpu_id);
 
 /* 跨单元共享的进程管理 extern (核心与 RIP 层都用) */
 extern art_tree *pid2proc_tree;

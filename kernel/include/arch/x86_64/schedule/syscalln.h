@@ -42,4 +42,9 @@
 #define SYSCALL_KMOD_PROBE      30   /* 诊断探针：返回 MAGIC|impl_generation<<32；
                                         语义固定，实现允许被治理层热替换 */
 
+/* ---- 调试/实验槽（32..63 保留区；不进 0..31 固定契约表） ----
+ * 32: sched_ctl. a0=0 GET -> 解析后的进度反馈模式;
+ *     a0=1 SET(a1=mode 0..3) -> 新解析模式; 其它 -EINVAL。 */
+#define SYSCALL_SCHED_CTL       32
+
 #endif

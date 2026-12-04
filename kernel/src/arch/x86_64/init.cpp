@@ -22,6 +22,8 @@
 #include <arch/x86_64/ioapic/ioapic.h>
 #include <arch/x86_64/schedule/sched.h>
 #include <arch/x86_64/schedule/sched_bench.h>
+#include <arch/x86_64/schedule/sched_internal.h>
+#include <arch/x86_64/pmu/pmu.h>
 #include <arch/x86_64/pit/pit.h>
 #include <drivers/net/e1000.h>
 #include <kmod/kmod.h>
@@ -141,6 +143,13 @@ void __init x86_64_init(void){
 #endif
     InitFunc("SIMD Core 0",simd_cpu_init(this_cpu()));
     InitFunc("Intel SMEP & SMAP",enable_smep_smap());
+
+    /* PMU: 只探测/编程固定计数器 0（退休指令数），供调度反馈模式 2
+     * 使用。不可用时日志会明确写 "unavailable"，调度器回退 RIP。 */
+    InitFunc("PMU",PmuInitBsp());
+    kinfoln("[sched] progress feedback: mode=%d (raw=%d, pmu=%s)",
+            (int)SchedFeedbackGetMode(), (int)SchedFeedbackRawMode(),
+            PmuAvailable() ? "available" : "unavailable");
 
     /* syscall 入口装配：编号/参数/返回/错误码/语义固定；实现由组件注册。 */
     InitFunc("Syscall",syscall_init());

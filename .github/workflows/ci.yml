@@ -33,6 +33,10 @@ jobs:
         working-directory: tests
         run: make -B slub slub-poison fc fc-reg sched slub-mt fc-mt
 
+      - name: PMU CPUID.0AH decode (host)
+        working-directory: tests
+        run: make -B pmu && ./bin/pmu_test
+
       - name: "kprintf fuzz (ASAN+UBSAN, 债务 #6)"
         working-directory: tests
         run: make -B fuzz && ./bin/kprintf_fuzz

@@ -133,6 +133,7 @@ GENERATE_IGN3()) {
     if (big_read) {
         /* 大读: 逐 8 KiB 块读入并直接拷给用户, 不建立缓存前缀。 */
         size_t done = 0;
+        uint32_t yield_ctr = 0;
         while (done < (size_t)count) {
             size_t n = (size_t)count - done;
             if (n > bounce_cap) n = bounce_cap;
@@ -146,6 +147,14 @@ GENERATE_IGN3()) {
             }
             done += got;
             if (got < n) break;
+            /* 长 fread 在 syscall_entry 的 cli 下运行，会把定时器中断
+               一起挡住（实测 2MB 读 273ms）。每 16 块 (128KiB) 让出一次：
+               Yield 走软件 SCHED_VEC，不依赖 IF；Switch 入口的
+               TimerTickWheels 会按 HPET 时间唤醒睡眠线程。16 块的
+               间隔把交互线程等待上限从"整个大读"降到 ~15ms，同时
+               避免 16KiB 那种过于频繁的 FS/缓存状态交错。 */
+            if ((++yield_ctr & 15u) == 0u)
+                Schedule::Yield();
         }
         if (use_static) __atomic_clear(&s_bounce_busy[rcid], __ATOMIC_RELEASE);
         if (done > 0) FD->offset = cur_offset + done;

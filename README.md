@@ -206,16 +206,25 @@ SkylineSystem/
 
 ## 3. 核心特性
 
-### 3.1 调度器：EEVDF + RIP 反馈
+### 3.1 调度器：EEVDF + 可选执行进度反馈 + PMU
 
 每 CPU 一棵按虚拟 deadline 组织的红黑树（`min_vruntime_subtree` 增强 + 预取提示），
-加权时间片、动态基础 quantum 与 SMP push/steal 负载均衡。在此之上，RIP 反馈在
-定时器 tick 间采样线程 RIP 进度，经 Q10 定点双通道 EWMA（死区 + 滞回）得到快/慢乘子，
-用于拉长或缩短抢占 quantum——忙等线程被更频繁打断，有进展线程获得更长连续运行。
+入队 START_DEBIT、±2S lag 边界、加权虚拟 deadline、avg-cap 运行预算，以及动态基础
+quantum 与 SMP push/steal 负载均衡。
 
-它不改变 CPU 份额。反馈不进入 `Pick()`，vruntime 按真实流逝时间计费，虚拟 deadline 是
-`vruntime + const`，所以它影响的是中断延迟，不是公平份额。目前也没有量化基准，
-`sched_bench` 只验证 EWMA 收敛。详见 [docs/scheduler.md](docs/scheduler.md)。
+执行进度反馈有三档：`0`=纯 EEVDF、`1`=RIP 差分、`2`=PMU retired instructions、
+`3`=AUTO（PMU 可用则 2，否则 0；RIP 只在显式设置时启用）。PMU 探 CPUID.0AH、按需编程
+`IA32_FIXED_CTR0/CTRL`，48-bit 回绕掩码 + sanity 上界拒绝复位/迁移跳变。反馈不进入
+`Pick()`，vruntime 按真实流逝时间计费，所以它影响抢占节奏与响应延迟，不改变 CPU 份额。
+
+闭环观测：syscall 32 `sched_ctl`（op 0..23，其中 16/18/22 仅 trusted）暴露 resolved/raw 模式、
+PMU 信息位图、唤醒抢占计数器、同核/跨核唤醒与唤醒→消费延迟、调度 tick gap 和慢 syscall 计数；
+桌面 `[perf]` 行输出 `preempt/wake/ipi/cursor/csleep/slow/tgap/sslow`。原版 QEMU/TCG 无 PMU
+（`pmu=0x0`）时 AUTO 解析为 off；定制 QEMU 8.2.2 TCG 原型已验证 fixed0 计数、非零自检与
+AUTO→PMU（复现见 `tests/pmu/`）。`/mp/sched.mode` 可在启动时切换模式，同一 ISO 做 A/B。定时器侧：`Switch` 在有
+睡眠者时把 LAPIC 重臂压到 1ms，`Sleep`/定时器轮改用 HPET 细时钟（`FineMS`），光标 2ms 节拍的
+`csleep` 降到 ~0.6ms、`cursor` 平均 ~0.8ms（最大 ~10ms）。详见
+[docs/scheduler.md](docs/scheduler.md)、[docs/pmu.md](docs/pmu.md)。
 
 ### 3.2 GUI：软件合成器 + 窗口管理器
 
@@ -227,8 +236,9 @@ SkylineSystem/
   共享计数器，迟到帧的 ack 不会满足当前帧；超时降级只补画"worker 没在写"的
   条带，并等待在飞 worker 退出后再改链表。
 - worker 等帧用 spin→`sys_yield`。之前 AP 上 `Schedule::Sleep` 不醒的内核 bug 已修：
-  `Switch()` 从本核 SCHED_VEC 推进定时器轮（`TimerTickWheels()`），idle 在有睡眠者时
-  按 1ms 重武装；后续可把 worker 换成真睡眠，进一步省掉空闲 CPU。
+  `Switch()` 从本核 SCHED_VEC 推进定时器轮（`TimerTickWheels()`）；有睡眠者时
+  `Switch()` 会把 LAPIC 重臂压到 1ms（不再等完整量子），`Sleep` 醒来延迟（`csleep`）
+  从 ~1.5ms 降到 ~0.6ms，光标总迟到 ~0.8ms。
 - 光标是独立线程（~2ms 采样）：主循环把夹紧后的坐标发布到普通全局 `g_mouse_pos`
   （单条 64 位原子存），光标线程只读这份内存并重绘 2×16 行。实测同进程两个线程
   直接读内核鼠标页时，一个线程会长期读到全 0（跨核陈旧翻译），因此不再让光标线程
@@ -607,7 +617,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 | [kernel-modules.md](docs/kernel-modules.md) | kmod ABI、ET_REL 加载器、拓扑图、能力、事务加载/回滚、热替换、席位、Tier0 共享服务 |
 | [kernel-components.md](docs/kernel-components.md) | 全内核组件化台账：Tier 划分、内建组件线格式、启动映射、契约清单、迁移状态与路线图 |
 | [architecture.md](docs/architecture.md) | 分层、目录、启动序列（Tier0 + 组件拓扑） |
-| [scheduler.md](docs/scheduler.md) | EEVDF + RIP 反馈调度器（含"它不做什么"说明） |
+| [scheduler.md](docs/scheduler.md) | EEVDF（START_DEBIT、±2S lag、加权虚拟 deadline、avg-cap 预算）+ AUTO/RIP/PMU 反馈、1ms LAPIC 重臂与 HPET 细时钟、唤醒/tick-gap/慢 syscall 诊断（含"它不做什么"说明） |
 | [memory.md](docs/memory.md) | 4 级页表、大页、CoW、SLUB、TLB shootdown、W^X |
 | [smp.md](docs/smp.md) | AP bring-up、per-CPU、GS base、XSave、SMAP/SMEP |
 | [syscall.md](docs/syscall.md) | 非 POSIX syscall ABI 参考 |
@@ -654,7 +664,11 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
    延迟。Setup 安装的是完整 OS 系统树到 ext4 `/mp/system`，不做分区/MBR/
    limine bios-install 的裸机写盘；默认不复制专有 doom.wad/TTF。DOOM_TINY
    压的是固定 buffer/WAD 音频体积，不是 RP2040 384KB 级别。
-8. 调度器 RIP 反馈无量化基准：只验证 EWMA 收敛，不宣称性能收益。
+8. 调度器进度反馈没有大规模量化基准：默认 `AUTO`（PMU 可用则启用模式 2，否则关闭；RIP 仅在显式
+   设置时启用），已有 DOOM A/B（33.96 vs 33.84 FPS，在噪声内）与唤醒延迟观测，但不宣称性能收益。
+9. 调度器/PMU 未完成项：`fread`/`load` 的长关中断段已用 `[syscall] slow` 定位但尚未修复；
+   间歇性停摆的根因仍在查（kmod 锁自旋诊断进行中）；PMU fixed0 计数、自检和 AUTO→PMU 已在
+   定制 QEMU 8.2.2 TCG 原型中跑通（见 `tests/pmu/`），但真机时序、异常边界与完整事件仍待验证。
 
 ---
 

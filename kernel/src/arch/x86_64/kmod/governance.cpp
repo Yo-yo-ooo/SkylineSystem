@@ -1791,11 +1791,12 @@ int32_t KmodGovLoad(const char *name, const char *version, uint32_t flags)
                     for (uint32_t k = 0; k < n_committed; k++) {
                         kmod_module_t *m = &g_kmod_modules[committed[k]];
                         kmod_log("[kmod] loaded %s@%s slot#%d gen=%u "
-                                 "imports=%u exports=%u (tx=%u/%u)\n",
+                                 "imports=%u exports=%u img=%p+%lluB (tx=%u/%u)\n",
                                  m->name, m->version, (int)committed[k],
                                  (unsigned)m->generation, (unsigned)m->n_imports,
-                                 (unsigned)m->n_exports, (unsigned)token,
-                                 (unsigned)n_committed);
+                                 (unsigned)m->n_exports, (void*)m->img.mem,
+                                 (unsigned long long)m->img.size,
+                                 (unsigned)token, (unsigned)n_committed);
                     }
                 }
             }

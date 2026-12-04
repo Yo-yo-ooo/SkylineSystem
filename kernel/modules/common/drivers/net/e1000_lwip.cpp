@@ -25,6 +25,10 @@
 #include <lwip/raw.h>
 #include <lwip/inet_chksum.h>
 
+/* 诊断: 把网关 ping 间隔从 3s 压到 50ms，用于复现网络驱动锁竞争
+   （用户怀疑停摆与 NIC 锁相关）。默认 0，生产路径不变。 */
+#define NET_PING_STRESS 0
+
 /* sys_now 的 C 链接定义在 lwip_port.c; 这里只提供时间源 */
 extern "C" uint64_t net_time_ms(void) { return PIT::TimeSinceBootMS(); }
 
@@ -313,9 +317,10 @@ static void lwip_thread(void) {
             logged_ip = true;
         }
 
-        /* ping 网关: 每 3 秒一次 */
+        /* ping 网关: 每 3 秒一次 (NET_PING_STRESS=1 时 50ms 压测) */
         static uint64_t last_ping = 0;
-        if (now - last_ping >= 3000) {
+        const uint64_t ping_iv = NET_PING_STRESS ? 50u : 3000u;
+        if (now - last_ping >= ping_iv) {
             if (g_ping_send_time && now - g_ping_send_time > 10000) {
                 g_rtt_lost++;               // 上轮 ping 无回复
                 g_ping_send_time = 0;
