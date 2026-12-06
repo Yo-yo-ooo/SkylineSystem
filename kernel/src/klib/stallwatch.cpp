@@ -166,6 +166,42 @@ static void dump_all_cpus(uint32_t focus) {
     kerrorln("================================================================");
 }
 
+/* 报告正文策略 (防刷屏):
+   一次全量 dump (锁环 + 每核现场 + 栈扫描) 约 35 行, 原来最多连打 20 次
+   ≈ 700 行 —— 串口是同步逐字节写 (115200 ≈ 11.5 KB/s), 这 700 行要占掉
+   好几秒并且全程握着 ptf_lock, 其它核的日志全被堵住, 真正的现场反而被
+   淹没。现在: 前 STALL_FULL_DUMPS 次打全量 (诊断价值集中在第一次),
+   之后同一批停滞只打"每核一行"摘要, 计数保留。 */
+#define STALL_FULL_DUMPS 2
+static uint32_t g_watch_full_dumps = 0;
+static uint32_t g_watch_compact = 0;
+
+static void dump_compact_cpu(uint32_t i, stall_slot_t *s) {
+    kerrorln("  cpu %u: rip=%p vec=%llu irq=%s timer=%s%s", i,
+             (void *)s->rip, (unsigned long long)s->int_no,
+             (s->rflags & 0x200) ? "ON" : "OFF",
+             s->timer_armed ? "armed" : "STOPPED",
+             s->wait_lock ? " blocked-on-lock"
+                          : (s->held_since ? " holding-lock" : ""));
+}
+
+static void stall_report_body(uint32_t focus) {
+    if (g_watch_full_dumps < STALL_FULL_DUMPS) {
+        g_watch_full_dumps++;
+        dump_all_cpus(focus);
+        return;
+    }
+    g_watch_compact++;
+    kerrorln("  (full dump suppressed: repeat #%u, first %u reports carry it)",
+             (unsigned)g_watch_compact, (unsigned)STALL_FULL_DUMPS);
+    for (uint32_t i = 0; i < STALL_SLOTS; i++) {
+        stall_slot_t *s = (stall_slot_t *)&g_stall_slots[i];
+        if (s->seq == 0) continue;
+        dump_compact_cpu(i, s);
+    }
+    kerrorln("================================================================");
+}
+
 /* 是否有别的核正卡在某把锁上 (等锁记录新鲜且确实在等) —— 配合"持锁太久"
    判据用: 没人等的长临界区不值得报警。 */
 static bool anyone_waiting_for(uint32_t holder, uint64_t tsc) {
@@ -238,7 +274,7 @@ void stall_watch_tick(void) {
                      "CPU waits ==========",
                      i, (unsigned long long)tsc_age(tsc, s->held_since),
                      (void *)s->holder_rip);
-            dump_all_cpus(i);
+            stall_report_body(i);
             return;
         }
         if (s->wait_since && tsc_age(tsc, s->wait_since) > STALL_LOCK_TSC_LIMIT) {
@@ -262,7 +298,7 @@ void stall_watch_tick(void) {
                      (unsigned long long)h,
                      (unsigned long long)tsc_age(tsc, hs->held_since),
                      (void *)hs->holder_rip);
-            dump_all_cpus(i);
+            stall_report_body(i);
             return;
         }
     }
@@ -302,8 +338,8 @@ void stall_watch_tick(void) {
                  "(reported by CPU %u) ==========",
                  i, (unsigned long long)(now - g_watch_stale_since[i]), me);
         /* 心跳停滞时把整机现场都打出来: 只看一个核拼不出锁环。
-         * dump_all_cpus 会逐核打印"持锁 site / 等锁 site"。 */
-        dump_all_cpus(i);
+         * stall_report_body 内部决定打全量还是摘要 (防刷屏)。 */
+        stall_report_body(i);
     }
 }
 

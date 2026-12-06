@@ -226,7 +226,7 @@ struct TBRect {
 /* 药丸区从开始按钮右侧开始；所有调用点（绘制 + 命中测试）共用这个宏，
    不会出现"画在 A 处、点在 B 处"的漂移。 */
 #define TB_LEFT_MARGIN  (SKY_START_BTN_X + SKY_START_BTN_W + TB_GAP)
-#define SKY_TRAY_RESERVE 104
+#define SKY_TRAY_RESERVE 164
 
 struct StartItem {
     const char* label;
@@ -338,13 +338,14 @@ static int tb_layout(TBRect* r, int cap, int consoleHidden, int consoleMinimized
     }
     if (ns == 0) return 0;
 
-    /* --- 1) 自然宽度（按字符数估算，见 tb_elide 注释） --- */
+    /* --- 1) 自然宽度（按字符数估算，见 tb_elide 注释） ---
+       34 → 46：左侧多了一个 14px 的应用色块图标 + 6px 间距。 */
     (void)f;
     int32_t want[24];
     int64_t total = 0;
     for (int i = 0; i < ns; i++) {
         int32_t len = (int32_t)strlen(src[i].title);
-        int32_t pw = len * TB_CHAR_W + 34;
+        int32_t pw = len * TB_CHAR_W + 46;
         if (pw < TB_MIN_W) pw = TB_MIN_W;
         if (pw > TB_MAX_W) pw = TB_MAX_W;
         want[i] = pw;
@@ -390,7 +391,7 @@ static int tb_layout(TBRect* r, int cap, int consoleHidden, int consoleMinimized
             r[i].title = r[i].text;
         } else {
             r[i].x = x; r[i].w = pw; r[i].id = src[i].id; r[i].state = src[i].state;
-            tb_elide(src[i].title, (pw - 34) / TB_CHAR_W, r[i].text, sizeof(r[i].text));
+            tb_elide(src[i].title, (pw - 46) / TB_CHAR_W, r[i].text, sizeof(r[i].text));
             r[i].title = r[i].text;
         }
         x += pw + TB_GAP;
@@ -438,6 +439,8 @@ static void wm_paint_start_menu(uint32_t H, uint32_t barH) {
     BasicDraw d(&fb);
     d.DrawRoundedRect(0, 0, W, MW, 14, 0xFF1B1F27u, true);
     d.DrawRoundedRect(0, 0, W, MW, 14, 0xFF4A5260u, false);
+    /* 顶部 1px 受光高光 + 标题区略亮的底色，让菜单有"面板"而不是"色块" */
+    DrawFillRect(&fb, 14, 1, (uint32_t)(W - 28), 1u, 0xFF5A6478u);
 
     TTF_Font* f = console_font();
     const uint32_t INK    = 0xFFE9E9EFu;
@@ -478,15 +481,15 @@ static void wm_paint_start_menu(uint32_t H, uint32_t barH) {
                                i * (int32_t)SKY_START_ITEM_H;
             const bool sel = (i == g_startSel);
             if (sel) {
-                DrawFillRect(&fb, 10, (uint32_t)iy, (uint32_t)(W - 20),
-                             32u, HILITE);
-                DrawFillRect(&fb, 10, (uint32_t)iy, 3u, 32u, ACCENT);
+                /* 选中条：圆角高亮 + 左侧圆角 accent 竖条（原来是直角矩形） */
+                d.DrawRoundedRect(10, iy, W - 20, 32, 6, HILITE, true);
+                d.DrawRoundedRect(10, iy + 6, 3, 20, 1, ACCENT, true);
             }
-            /* 图标色块：应用=accent，Console=灰，About=暖黄 */
+            /* 图标色块：应用=accent，Console=灰，About=暖黄（圆角小方块） */
             const uint32_t icon = kStartItems[i].kind == 2 ? WARN
                                 : kStartItems[i].kind == 1 ? 0xFF7A8494u
                                 : ACCENT;
-            DrawFillRect(&fb, 20, (uint32_t)(iy + 9), 14u, 14u, icon);
+            d.DrawRoundedRect(20, iy + 9, 14, 14, 3, icon, true);
             if (f)
                 TTF_DrawText(&fb, f, 48, iy + 5, kStartItems[i].label,
                              sel ? 0xFFFFFFFFu : INK);
@@ -501,6 +504,17 @@ static void wm_paint_start_menu(uint32_t H, uint32_t barH) {
                                   : "Up/Down  Enter  Esc    Ctrl+Alt+B",
                      DIM);
     }
+}
+
+/* 任务栏药丸左侧的应用色块：按窗口 id 稳定取色（同一个窗口每次都是同一个
+   颜色，重启后也不变），溢出指示药丸 (id < 0) 用中性灰。 */
+static uint32_t tb_app_color(int32_t id) {
+    static const uint32_t kPal[] = {
+        0xFF60CDFFu, 0xFF7BD88Fu, 0xFFF0C674u, 0xFFB48EF7u,
+        0xFFFF8A65u, 0xFF4DD0C4u, 0xFFF06292u, 0xFF9FA8DAu,
+    };
+    if (id < 0) return 0xFF7A8494u;
+    return kPal[(uint32_t)id % (sizeof(kPal) / sizeof(kPal[0]))];
 }
 
 static void wm_draw_taskbar(uint32_t* wall, const uint32_t* cleanBar,
@@ -540,9 +554,17 @@ static void wm_draw_taskbar(uint32_t* wall, const uint32_t* cleanBar,
         const uint32_t face = on ? SKYRGB_TBTN_ON : SKYRGB_TBTN_IDLE;
         pill.DrawRoundedRect(t->x, py, t->w, ph, 7, face, true);
         pill.DrawRoundedRect(t->x, py, t->w, ph, 7, on ? SKYRGB_ACCENT : SKYRGB_BORDER, false);
-        if (on) DrawFillRect(&lb, t->x + 2, py + 5, 3, ph - 10, SKYRGB_ACCENT);
+        /* 应用色块图标（14x14 圆角），文字让到它右边 */
+        pill.DrawRoundedRect(t->x + 10, py + (ph - 14) / 2, 14, 14, 3,
+                             tb_app_color(t->id), true);
+        /* Win11 的"运行中/激活"指示：底部居中的一小段 accent 下划线 */
+        if (on) {
+            const int32_t uw = t->w > 40 ? 18 : 10;
+            DrawFillRect(&lb, t->x + (t->w - uw) / 2, py + ph - 3, uw, 2,
+                         SKYRGB_ACCENT);
+        }
         if (f)
-            TTF_DrawText(&lb, f, t->x + 16, py + (ph - 22) / 2,
+            TTF_DrawText(&lb, f, t->x + 30, py + (ph - 22) / 2,
                          t->title, on ? 0xFFFFFFFFu : SKYRGB_INK);
     }
 
@@ -599,6 +621,31 @@ static void wm_draw_taskbar(uint32_t* wall, const uint32_t* cleanBar,
     if (tf && haveClock) {
         TTF_DrawText(&lb, tf, right - w1, blockTop,             line1, SKYRGB_TRAY_INK);
         TTF_DrawText(&lb, tf, right - w2, blockTop + th + 2,    line2, SKYRGB_TRAY_INK);
+    }
+
+    /* 托盘图标：分隔线 + 网络信号条 + 音量喇叭，全部用基本图元画（不依赖
+       字体，缺字体时托盘也不会空一块）。位置按时钟块的实际宽度左推，时钟
+       本身的位置不变，所以既有门禁/截图采样不受影响。 */
+    {
+        const int32_t cy   = (int32_t)y0 + (int32_t)barH / 2;
+        const int32_t cw   = (haveClock && tf) ? blockW : 72;
+        const int32_t sepX = right - cw - 18;
+        DrawFillRect(&lb, sepX, (uint32_t)(cy - 9), 1, 18, 0xFF3A3A44u);
+
+        /* 网络：四根递增信号条 */
+        const int32_t nx = sepX - 26;
+        for (int b = 0; b < 4; b++) {
+            const int32_t bh = 4 + b * 3;
+            DrawFillRect(&lb, nx + b * 5, (uint32_t)(cy + 7 - bh), 3, (uint32_t)bh,
+                         SKYRGB_TRAY_INK);
+        }
+
+        /* 音量：喇叭机身 + 喇叭口 + 一道声波 */
+        const int32_t vx = nx - 26;
+        DrawFillRect(&lb, vx,     (uint32_t)(cy - 3), 4,  6, SKYRGB_TRAY_INK);
+        DrawFillRect(&lb, vx + 4, (uint32_t)(cy - 6), 3, 12, SKYRGB_TRAY_INK);
+        DrawLine(&lb, vx + 10, cy - 4, vx + 12, cy,     SKYRGB_TRAY_INK);
+        DrawLine(&lb, vx + 12, cy,     vx + 10, cy + 4, SKYRGB_TRAY_INK);
     }
 }
 

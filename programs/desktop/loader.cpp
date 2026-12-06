@@ -90,6 +90,27 @@ static inline float rounded_sdf(float px, float py, float rx, float ry, float r)
     return __builtin_sqrtf(qx * qx + qy * qy) - r;
 }
 
+/* 标题栏的竖向明暗：顶边 1px 高光 + 自上而下由亮到暗的缓变（Win11 Mica 的
+   "受光"感），比原来一整条平涂的色块更有层次。系数是乘法，超 255 的通道钳到
+   255；by 是 body 空间的行号（0 = 标题栏最上一行，TH-1 = 分隔线那一行）。 */
+static inline uint32_t sky_title_fill(int32_t by, int32_t TH) {
+    const uint32_t t = SkyRGBTitle();
+    float k;
+    if (by <= 0)          k = 1.18f;              /* 顶边 1px 高光 */
+    else if (by >= TH - 2) k = 0.93f;             /* 紧贴分隔线的最暗行 */
+    else {
+        const float u = (float)by / (float)(TH - 2);   /* 0..1 */
+        k = 1.08f - 0.15f * u;
+    }
+    uint32_t r = (uint32_t)((float)((t >> 16) & 0xFF) * k + 0.5f);
+    uint32_t g = (uint32_t)((float)((t >> 8)  & 0xFF) * k + 0.5f);
+    uint32_t b = (uint32_t)((float)( t        & 0xFF) * k + 0.5f);
+    if (r > 255u) r = 255u;
+    if (g > 255u) g = 255u;
+    if (b > 255u) b = 255u;
+    return (r << 16) | (g << 8) | b;
+}
+
 /* Stamp the three Win11 caption glyphs (minimize / maximize-or-restore /
    close), right-aligned inside a body whose top-left within the tightly
    packed surface is (bx0,by0) and whose width is bodyW. Shared by the fixed
@@ -143,7 +164,9 @@ void SkyPaintChromeSized(FrameBuffer *wb, int32_t surfW, int32_t surfH,
     const float SH_OX    = 3.f;                     /* shadow offset right    */
     const float SH_OY    = 5.f;                     /* shadow offset down     */
     const float SH_RANGE = (float)SKYWIN_SHADOW - 2.f;
-    const float SH_MAX   = 0.28f;                   /* nearest shadow alpha   */
+    /* 阴影强度走运行期主题 (sky.set_window_style 的 shadow_alpha)，默认仍是
+       原来的 0.28；之前这里写死 0.28，Lua 里配的 shadow_alpha 实际不生效。 */
+    const float SH_MAX   = SkyShadowMax();          /* nearest shadow alpha   */
 
     uint32_t *out = (uint32_t*)wb->BaseAddress;
     for (int32_t y = 0; y < SH; y++) {
@@ -165,7 +188,7 @@ void SkyPaintChromeSized(FrameBuffer *wb, int32_t surfW, int32_t surfH,
                 uint32_t fill;
                 if (d > -1.0f)                fill = SkyRGBBorder();   /* hairline */
                 else if ((int32_t)by == TH-1) fill = SkyRGBSeparator();      /* separator*/
-                else if (by < (float)TH)      fill = SkyRGBTitle();
+                else if (by < (float)TH)      fill = sky_title_fill((int32_t)by, TH);
                 else                          fill = paperRGB;       /* client paper */
                 out[idx] = 0xFF000000u | (fill & 0x00FFFFFFu);
                 continue;
@@ -183,7 +206,8 @@ void SkyPaintChromeSized(FrameBuffer *wb, int32_t surfW, int32_t surfH,
             float aOut = cov + sh * (1.f - cov);
             if (aOut <= 0.003f) { out[idx] = 0; continue; }
 
-            uint32_t fill = (by < (float)TH) ? SkyRGBTitle() : paperRGB;
+            uint32_t fill = (by < (float)TH) ? sky_title_fill((int32_t)by, TH)
+                                             : paperRGB;
             uint32_t fr = (fill >> 16) & 0xFF, fg = (fill >> 8) & 0xFF, fb = fill & 0xFF;
             /* shadow is pure black, so out_rgb = fill*cov / aOut */
             uint32_t oa = (uint32_t)(aOut * 255.f + 0.5f);

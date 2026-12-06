@@ -129,10 +129,14 @@ void console_stdout_write(const char* s, size_t n);
 #define sprintf sprintf_
 int32_t sprintf_(char* buffer, const char* format, ...);
 
-#define ppokln(...) printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__);printf_("\n")
-#define pinfoln(...) printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__ );printf_("\n")
-#define pwarnln(...) printf_("[\033[38;2;255;255;0mWARN\033[0m] " __VA_ARGS__);printf_("\n")
-#define perrorln(...) printf_("[\033[38;2;255;0;0mKERR\033[0m] " __VA_ARGS__);printf_("\n")
+/* 与内核 kprintf.h 同一处修正: 日志宏必须展开成**单条语句**。
+   原来是 `printf_(前缀);printf_("\n")` 两条, 任何没加花括号的
+   if / else / for / while 只会受控于第一条, 于是条件不成立时也会在
+   终端里吐一个空行。包进 do { } while (0) 后语义与直觉一致。 */
+#define ppokln(...)   do { printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+#define pinfoln(...)  do { printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+#define pwarnln(...)  do { printf_("[\033[38;2;255;255;0mWARN\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+#define perrorln(...) do { printf_("[\033[38;2;255;0;0mKERR\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
 
 #define ppok(...) printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__)
 #define pinfo(...) printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__)

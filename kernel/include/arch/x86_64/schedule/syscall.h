@@ -73,14 +73,16 @@ void syscall_init();
                         uint64_t ign_3,uint64_t ign_4,syscall_frame_t* nullframe
 #define GENERATE_IGN6() uint64_t ign_0,uint64_t ign_1,uint64_t ign_2,\
                         uint64_t ign_3,uint64_t ign_4,uint64_t ign_5,syscall_frame_t* nullframe
-#define IGNV_2() IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(nullframe);
-#define IGNV_3() IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);IGNORE_VALUE(nullframe);
-#define IGNV_4() IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);\
-                IGNORE_VALUE(ign_3);IGNORE_VALUE(nullframe);
-#define IGNV_5() IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);\
-                IGNORE_VALUE(ign_3);IGNORE_VALUE(ign_4);IGNORE_VALUE(nullframe);
-#define IGNV_6() IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);\
-                IGNORE_VALUE(ign_3);IGNORE_VALUE(ign_4);IGNORE_VALUE(ign_5);IGNORE_VALUE(nullframe);
+/* 同 kprintf.h 的理由: 这些宏展开成多条语句, 不加花括号地写在
+   if / for / while 后面时只有第一条受控。统一包成单条语句。 */
+#define IGNV_2() do { IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(nullframe); } while (0)
+#define IGNV_3() do { IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);IGNORE_VALUE(nullframe); } while (0)
+#define IGNV_4() do { IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);\
+                IGNORE_VALUE(ign_3);IGNORE_VALUE(nullframe); } while (0)
+#define IGNV_5() do { IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);\
+                IGNORE_VALUE(ign_3);IGNORE_VALUE(ign_4);IGNORE_VALUE(nullframe); } while (0)
+#define IGNV_6() do { IGNORE_VALUE(ign_0);IGNORE_VALUE(ign_1);IGNORE_VALUE(ign_2);\
+                IGNORE_VALUE(ign_3);IGNORE_VALUE(ign_4);IGNORE_VALUE(ign_5);IGNORE_VALUE(nullframe); } while (0)
 
 typedef uint64_t (syscall_function)(uint64_t,uint16_t,uint64_t,uint64_t,uint64_t,uint64_t);
 

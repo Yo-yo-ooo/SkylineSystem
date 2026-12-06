@@ -188,6 +188,61 @@ static int sky_wallpaper_rect(lua_State *L)
     return 0;
 }
 
+/* 径向柔光：把 (cx,cy) 为圆心、radius 为半径的圆内像素**加色**叠加到已有
+   像素上，衰减用 (1 - d²/r²)²（中心柔和、边缘无硬边），strength 是最大加色
+   百分比 (0..100)。
+   为什么要有这个原语：柔光如果用脚本按 4px 竖条逐段算颜色再 hline，1024x768
+   要 ~20 万次 Lua→C 调用；QEMU TCG 下每次调用约 16us，实测整整 3.1 秒 ——
+   开机直接从 6s 拖到 15s。颜色/几何仍然完全由脚本决定，这里只提供"加色混合"
+   这一个光栅化动作（与 hline/rect 同类的像素原语）。 */
+static int sky_wallpaper_glow(lua_State *L)
+{
+    const int64_t cx     = (int64_t)luaL_checkinteger(L, 1);
+    const int64_t cy     = (int64_t)luaL_checkinteger(L, 2);
+    const int64_t radius = (int64_t)luaL_checkinteger(L, 3);
+    const uint32_t rgb   = wp_color(L, 4);
+    int64_t strength     = (int64_t)luaL_optinteger(L, 5, 30);
+    if (!g_wp || radius <= 0 || strength <= 0)
+        return 0;
+    if (strength > 100) strength = 100;
+
+    const int64_t cr = (int64_t)((rgb >> 16) & 0xFF);
+    const int64_t cg = (int64_t)((rgb >> 8) & 0xFF);
+    const int64_t cb = (int64_t)(rgb & 0xFF);
+
+    int64_t y0 = cy - radius, y1 = cy + radius;
+    if (y0 < 0) y0 = 0;
+    if (y1 > (int64_t)g_wp_h - 1) y1 = (int64_t)g_wp_h - 1;
+    int64_t x0 = cx - radius, x1 = cx + radius;
+    if (x0 < 0) x0 = 0;
+    if (x1 > (int64_t)g_wp_w - 1) x1 = (int64_t)g_wp_w - 1;
+
+    const uint64_t rr = (uint64_t)radius * (uint64_t)radius;
+    for (int64_t y = y0; y <= y1; y++) {
+        const int64_t dy = y - cy;
+        const uint64_t dy2 = (uint64_t)(dy * dy);
+        if (dy2 >= rr) continue;
+        for (int64_t x = x0; x <= x1; x++) {
+            const int64_t dx = x - cx;
+            const uint64_t d2 = dy2 + (uint64_t)(dx * dx);
+            if (d2 >= rr) continue;
+            /* t = 1 - d²/r²，量化到 0..256；a = t²/256（0..256） */
+            const uint64_t t = 256ull - (d2 * 256ull) / rr;
+            const uint64_t a = (t * t) >> 8;
+            uint32_t p = g_wp[(uint64_t)y * g_wp_w + (uint64_t)x];
+            int64_t r = (int64_t)((p >> 16) & 0xFF) + (cr * (int64_t)a * strength) / (256 * 100);
+            int64_t g = (int64_t)((p >> 8) & 0xFF)  + (cg * (int64_t)a * strength) / (256 * 100);
+            int64_t b = (int64_t)(p & 0xFF)         + (cb * (int64_t)a * strength) / (256 * 100);
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            g_wp[(uint64_t)y * g_wp_w + (uint64_t)x] =
+                0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* sky.* 窗口主题 API                                                  */
 /* ------------------------------------------------------------------ */
@@ -275,6 +330,7 @@ static int sky_get_style(lua_State *L)
  *   wallpaper.pitch_pixels / pitch_bytes  单位：像素 / 字节（tight pitch）
  *   wallpaper.bpp=4       wallpaper.format="ARGB8888"
  *   wallpaper.fill / pixel / hline / vline / rect   绘制方法（点调用）
+ *   wallpaper.glow(cx, cy, radius, rgb, strength_pct)  径向加色柔光
  * 脚本在 SkyLuaInit 加载前即可直接使用该变量；C++ 只提供 framebuffer 与像素原语，
  * 不解析任何壁纸图案/颜色配置。 */
 static void push_wallpaper_var(lua_State *L)
@@ -310,6 +366,8 @@ static void push_wallpaper_var(lua_State *L)
     lua_setfield(L, -2, "vline");
     lua_pushcfunction(L, sky_wallpaper_rect);
     lua_setfield(L, -2, "rect");
+    lua_pushcfunction(L, sky_wallpaper_glow);
+    lua_setfield(L, -2, "glow");
     lua_pushcfunction(L, sky_wallpaper_size);
     lua_setfield(L, -2, "size");
 }
@@ -326,6 +384,7 @@ static const luaL_Reg kSkyFuncs[] = {
     {"wallpaper_hline",   sky_wallpaper_hline},
     {"wallpaper_vline",   sky_wallpaper_vline},
     {"wallpaper_rect",    sky_wallpaper_rect},
+    {"wallpaper_glow",    sky_wallpaper_glow},
     {NULL, NULL},
 };
 
@@ -479,11 +538,17 @@ static int lua_run_config(const char *path, bool allow_fallback)
         LuaLogError("load: ", msg ? msg : "(unknown)");
         return -2;
     }
+    /* 主题脚本的耗时单独量化：壁纸是脚本逐行/逐段画出来的，改脚本很容易
+       把开机时间拉长几秒，没有这条日志就只能靠"desktop ready"的总时长猜。 */
+    const uint64_t t_script0 = __builtin_ia32_rdtsc();
     if (lua_pcall(g_L, 0, 0, 0) != LUA_OK) {
         const char *msg = lua_tostring(g_L, -1);
         LuaLogError("run: ", msg ? msg : "(unknown)");
         return -3;
     }
+    const uint64_t t_script1 = __builtin_ia32_rdtsc();
+    LuaLog("[desktop] lua: script ran %llu TSC ticks (wallpaper + style)\n",
+           (unsigned long long)(t_script1 - t_script0));
 
     LuaLog("[desktop] lua: source=%s\n", source);
     if (path && path[0])

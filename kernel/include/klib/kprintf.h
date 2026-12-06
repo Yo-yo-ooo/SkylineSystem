@@ -77,10 +77,19 @@ int32_t printf_(const char* format, ...);
 #define sprintf sprintf_
 int32_t sprintf_(char* buffer, const char* format, ...);
 
-#define kpokln(...) printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__);printf_("\n")
-#define kinfoln(...) printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__ );printf_("\n")
-#define kwarnln(...) printf_("[\033[38;2;255;255;0mWARN\033[0m] " __VA_ARGS__);printf_("\n")
-#define kerrorln(...) printf_("[\033[38;2;255;0;0mKERR\033[0m] " __VA_ARGS__);printf_("\n")
+/* 日志宏**必须是单条语句**。
+   原来写成 `printf_(前缀);printf_("\n")` 两条语句, 于是任何没加花括号的
+   if / else / for / while 只会受控于第一条:
+       if (cond) kinfoln("x");        // → if (cond) printf_(...); printf_("\n");
+   那个 `printf_("\n")` **每次都无条件执行** —— 条件不成立时就在串口上打出
+   一行空行。实测 `Schedule::CheckPreempt()` 里 `if (preempt_logs < 4u)
+   kinfoln("[sched] wakeup preempt ...")` 每次唤醒抢占都吐一个 '\n',
+   桌面起来后几十秒就把串口刷出几千行空行 (同时反复抢 ptf_lock)。
+   统一包进 do { } while (0): 展开后仍是一条语句, 语义与直觉一致。 */
+#define kpokln(...)   do { printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+#define kinfoln(...)  do { printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+#define kwarnln(...)  do { printf_("[\033[38;2;255;255;0mWARN\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+#define kerrorln(...) do { printf_("[\033[38;2;255;0;0mKERR\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
 
 #define kpok(...) printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__)
 #define kinfo(...) printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__)
@@ -89,9 +98,11 @@ int32_t sprintf_(char* buffer, const char* format, ...);
 
 
 #ifdef _SYS_DEBUG_OUT
-#define debugpln(...) printf_("[\033[38;2;255;0;255mDEBUG\033[0m] " __VA_ARGS__);printf_("\n")
-#else 
-#define debugpln
+#define debugpln(...) do { printf_("[\033[38;2;255;0;255mDEBUG\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+#else
+/* 关闭时也要展开成**一条语句**: 空宏会让 `if (x) debugpln("y"); else ...`
+   变成 else 悬空, 而多语句宏又会在条件不成立时漏出 '\n'。 */
+#define debugpln(...) do { } while (0)
 #endif
 
 /**
