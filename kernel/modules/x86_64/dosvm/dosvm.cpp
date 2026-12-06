@@ -12,9 +12,11 @@
  * g_cpu_offline_mask 过滤。硬件依据与完整序列见 programs/dos/trampoline.nasm。
  *
  * 分层：
- *   Tier0  smp.cpp / lapic.cpp / vmm.cpp / sched.cpp：offline 掩码 + IPI 过滤
- *   本文件  DynModule（resident）：trampoline 装载、0xF0 IPI handler、状态机、
- *          影屏、C 导出、syscall 210..214（原 dosvm.ko 门面已合并）
+ *   Tier0  smp/cpu_offline.{h,cpp}：offline 掩码**状态** + 内联读
+ *          lapic.cpp / vmm.cpp / sched.cpp / task.cpp：IPI 过滤
+ *   本文件  下线**策略**（dosvm_core_offline/online）+ DynModule（resident）：
+ *          trampoline 装载、0xF0 IPI handler、状态机、影屏、C 导出、
+ *          syscall 210..214（原 dosvm.ko 门面已合并）
  *   L3     programs/dos/main.cpp：80x25 文本屏窗口客户端
  *
  * 关键设计（与用户讨论的 VM86 方案对比）：
@@ -37,6 +39,7 @@
 #include <arch/x86_64/dosvm/dosvm_contract.h>
 #include <arch/x86_64/dosvm/dosvm_trampoline.h>
 #include <arch/x86_64/smp/smp.h>
+#include <arch/x86_64/smp/cpu_offline.h>
 #include <arch/x86_64/lapic/lapic.h>
 #include <arch/x86_64/interrupt/idt.h>
 #include <arch/x86_64/vmm/vmm.h>
@@ -857,5 +860,42 @@ KCOMPONENT_EXPORT_SYSCALL(dosvm, DOSVM_SYSCALL_STAGE, dosvm_stage_syscall);
 KCOMPONENT_EXPORT_SYSCALL(dosvm, DOSVM_SYSCALL_KEYS, dosvm_keys_syscall);
 KCOMPONENT_EXPORT_SYSCALL(dosvm, DOSVM_SYSCALL_MEM, dosvm_mem_syscall);
 KCOMPONENT_EXPORT_NAMESPACE(dosvm, "vendor.dosvm.syscall", dosvm_ns);
+
+/* ============================================================================
+ * 下线掩码的**策略**（Tier1）。掩码状态本身是 Tier0 的
+ * g_cpu_offline_mask{,_hi}：内核的 IPI / 调度 / TLB 路径必须能读它，而 kmod
+ * 的符号方向是单向的（内核 .kout 导出 -> .ko 导入），内核不能反向引用模块
+ * 符号。但"谁可以下线、置位与排空的语义"属于 dosvm，所以实现放在本模块
+ * —— 内核镜像里不再有任何 dosvm_* 实现。
+ *
+ * 注意：dosvm_core_offline() 只负责"置位 + 全屏障"，不发 IPI、不自旋等目标
+ * 核应答（会与本模块的 0xF0 IPI handler 形成死锁）。真正进入安全窗口由
+ * 0xF0 handler 自己 cli 完成；0xF0 向量在本掩码面前放行。
+ * ==========================================================================*/
+extern "C" int dosvm_core_offline(uint32_t cpu_id) {
+    /* MAX_CPU=128：越界拒绝；BSP(0) 承担 PIT/全局初始化，不允许摘除。 */
+    if (cpu_id >= (uint32_t)MAX_CPU || cpu_id == 0u) return -EINVAL;
+
+    uint64_t *word = cpu_offline_word(cpu_id);
+    const uint64_t bit = cpu_offline_bit(cpu_id);
+    /* fetch_or 的返回值让"已置位"判定与置位本身成为一次原子操作：
+       两个并发调用者只有一个能拿到 cleared 的旧值，另一个直接 -EBUSY，
+       且绝不误清别人持有的位。 */
+    const uint64_t old = __atomic_fetch_or(word, bit, __ATOMIC_ACQ_REL);
+    if (old & bit) return -EBUSY;
+
+    /* 排空：保证掩码对本核后续的所有 IPI 发送点可见（也让编译器不把
+       后面的发送越过这次置位）。不等待对方 —— 对方的安全窗口由 0xF0
+       handler 自行建立。 */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 0;
+}
+
+extern "C" void dosvm_core_online(uint32_t cpu_id) {
+    if (cpu_id >= (uint32_t)MAX_CPU || cpu_id == 0u) return;
+    __atomic_fetch_and(cpu_offline_word(cpu_id), ~cpu_offline_bit(cpu_id),
+                       __ATOMIC_ACQ_REL);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
 
 KCOMPONENT_END(dosvm)

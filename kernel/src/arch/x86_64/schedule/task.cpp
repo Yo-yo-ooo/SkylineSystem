@@ -16,7 +16,7 @@
 #include <arch/x86_64/pit/pit.h>
 #include <arch/x86_64/interrupt/gdt.h>
 #include <arch/x86_64/cpu/smap.h>      // SmapGuard
-#include <arch/x86_64/dosvm/dosvm_contract.h>
+#include <arch/x86_64/smp/cpu_offline.h>
 
 #ifndef likely
 #define likely(x)     __builtin_expect(!!(x), 1)
@@ -235,7 +235,7 @@ static void kill_thread_batch(thread_t *target, cpu_t *self_cpu, bool &need_wait
 
         /* Tier0 / dosvm: 离线核不收 64 位语义的 SCHED_VEC (底层也会丢),
            在源头跳过避免无谓的 kill 唤醒记账。 */
-        if (need_ipi && !dosvm_core_is_offline(t_cpu->id)) {
+        if (need_ipi && !cpu_is_offline(t_cpu->id)) {
             LAPIC::IPI(t_cpu->lapic_id, SCHED_VEC);
         }
         return;
@@ -481,7 +481,7 @@ namespace Schedule {
         if (was_running) {
             cpu_t *cur_cpu = this_cpu();
             /* Tier0 / dosvm: 离线核不收 64 位语义 SCHED_VEC。 */
-            if (cpu != cur_cpu && !dosvm_core_is_offline(cpu->id))
+            if (cpu != cur_cpu && !cpu_is_offline(cpu->id))
                 LAPIC::IPI(cpu->lapic_id, SCHED_VEC);
         }
     }

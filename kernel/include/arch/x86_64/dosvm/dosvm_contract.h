@@ -143,13 +143,14 @@ extern "C" {
 #define DOSVM_SEL_DATA16    0x20u   /* D=0, base=0, limit=0xffff         */
 #define DOSVM_SEL_CODE64    0x28u   /* L=1, D=0                          */
 
-/* ---- Tier0：单核 offline 掩码（smp.cpp 实现，dosvm 组件使用）------------ */
-extern volatile uint64_t g_cpu_offline_mask;
+/* ---- 单核 offline 掩码 ----------------------------------------------------
+ * 掩码**状态**与读路径在 Tier0（arch/x86_64/smp/cpu_offline.h：内联
+ * cpu_is_offline() + smp_lapic_is_offline()，状态字 g_cpu_offline_mask{,_hi}）；
+ * 置位/清位**策略**在 Tier1（kernel/modules/x86_64/dosvm/dosvm.cpp 末尾）。
+ * 内核镜像里不再有任何 dosvm_* 实现 —— 内核的 IPI/调度/TLB 路径只读中性
+ * 的 cpu_is_offline()。 */
 int  dosvm_core_offline(uint32_t cpu_id);   /* 置位并排空，返回 0 / -EBUSY */
 void dosvm_core_online(uint32_t cpu_id);    /* 清位 */
-int  dosvm_core_is_offline(uint32_t cpu_id);
-/* LAPIC 层按 lapic_id 查询（供 IPI 底层统一过滤；0xF0 专用向量放行）。 */
-int  dosvm_lapic_offline(uint32_t lapic_id);
 
 /* ---- resident DynModule 实现、由 kernel_exports.cpp 加入 .kout 导出表 ----
  * provider = "kernel"，contract = "kernel.dosvm.v1"，abi = 1。

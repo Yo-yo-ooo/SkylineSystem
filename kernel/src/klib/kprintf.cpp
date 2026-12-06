@@ -40,6 +40,10 @@
 #include <klib/klib.h>
 #include <print/e9print.h>
 
+#ifdef __x86_64__
+#include <arch/x86_64/smp/smp.h>   /* this_cpu() / MAX_CPU */
+#endif
+
 static spinlock_t ptf_lock = 0;
 extern uint32_t PrintFSERIAL;
 
@@ -52,6 +56,57 @@ void _putchar(char character){
     Serial::Write(character);
 #endif
     return;
+}
+
+/* ---- 控制台输出: 中断安全 + 重入安全 -------------------------------------
+   旧实现是 `spinlock_lock(&ptf_lock)` 一把裸自旋锁, 而且**开着中断**持锁。
+   内核里有三处会在中断上下文里打印:
+     - LAPIC 定时器 → Schedule::Internal::Switch → stall_watch_tick (看门狗自己)
+     - e1000 IRQ → PollRX 的慢路径诊断
+     - PS/2 鼠标 IRQ 的首包日志
+   只要本核正在 printf_ 里持锁时被这类中断打断, 中断里的打印就会**在自己
+   持有的锁上永旋**: 被打断的上下文永远回不去释放锁, 其它核一打印也全堵死。
+   整机表现为"日志停在某一行中间然后彻底静默"(实测停在 lwip 那一行), 而且
+   看门狗自己也在中断里打印, 所以连告警都出不来 —— 这就是那个小概率骤停。
+
+   现在分三层:
+     1) 抢锁前后各关一次中断 —— 拿锁的过程不能被本核中断打断;
+     2) 持锁期间**恢复中断** —— 串口一行 ~5ms, 关着中断写会把本核定时器/NIC
+        中断一起拖住;
+     3) 每核一个 ptf_busy: 本核已经在打印临界区里时 (NMI/异常, 或任何持锁
+        期间进来的打印) **直接写、不抢锁** —— 宁可交错几个字符, 绝不自旋。 */
+#ifdef __x86_64__
+#define PTF_CPUS MAX_CPU
+#else
+#define PTF_CPUS 1
+#endif
+static uint32_t ptf_busy[PTF_CPUS];
+
+static inline uint32_t ptf_cpu(void) {
+#ifdef __x86_64__
+    cpu_t *c = this_cpu();
+    return (c && c->id < (uint32_t)PTF_CPUS) ? c->id : 0u;
+#else
+    return 0u;
+#endif
+}
+
+static void ptf_flush(const char *buf, int32_t len) {
+    const uint32_t cpu = ptf_cpu();
+    if (__atomic_load_n(&ptf_busy[cpu], __ATOMIC_ACQUIRE)) {
+        /* 本核重入: 直接写, 不抢锁 (否则就是自己等自己) */
+        for (int32_t i = 0; i < len; i++) _putchar(buf[i]);
+        return;
+    }
+    const bool prev = Interrupt::SaveMask();
+    __atomic_store_n(&ptf_busy[cpu], 1u, __ATOMIC_RELEASE);
+    spinlock_lock(&ptf_lock);
+    Interrupt::Restore(prev);              /* 持锁期间开中断 */
+    for (int32_t i = 0; i < len; i++) _putchar(buf[i]);
+    const bool prev2 = Interrupt::SaveMask();
+    spinlock_unlock(&ptf_lock);
+    __atomic_store_n(&ptf_busy[cpu], 0u, __ATOMIC_RELEASE);
+    Interrupt::Restore(prev2);
 }
 
 
@@ -902,12 +957,8 @@ int32_t printf_(const char* format, ...) {
     int32_t write_len = (ret >= (int32_t)sizeof(buffer)) ? (sizeof(buffer) - 1) : ret;
 
     // Lock only while flushing the buffer to the underlying device to avoid interleaved multi-core output
-    spinlock_lock(&ptf_lock);
-    for (int32_t i = 0; i < write_len; i++) {
-        _putchar(buffer[i]);
-    }
-    spinlock_unlock(&ptf_lock);
-    
+    ptf_flush(buffer, write_len);
+
     return ret;
 }
 
@@ -934,13 +985,9 @@ int32_t vprintf_(const char* format, va_list va) {
     int32_t ret = _vsnprintf(_out_buffer, buffer, sizeof(buffer), format, va);
     
     int32_t write_len = (ret >= (int32_t)sizeof(buffer)) ? (sizeof(buffer) - 1) : ret;
-    
-    spinlock_lock(&ptf_lock);
-    for (int32_t i = 0; i < write_len; i++) {
-        _putchar(buffer[i]);
-    }
-    spinlock_unlock(&ptf_lock);
-    
+
+    ptf_flush(buffer, write_len);
+
     return ret;
 }
 

@@ -90,13 +90,15 @@ static inline float rounded_sdf(float px, float py, float rx, float ry, float r)
     return __builtin_sqrtf(qx * qx + qy * qy) - r;
 }
 
-/* 标题栏的竖向明暗：顶边 1px 高光 + 自上而下由亮到暗的缓变（Win11 Mica 的
-   "受光"感），比原来一整条平涂的色块更有层次。系数是乘法，超 255 的通道钳到
-   255；by 是 body 空间的行号（0 = 标题栏最上一行，TH-1 = 分隔线那一行）。 */
+/* 标题栏的竖向明暗：紧贴边框的 1px 高光 + 自上而下由亮到暗的缓变（Win11 Mica
+   的 "受光"感），比原来一整条平涂的色块更有层次。系数是乘法，超 255 的通道钳到
+   255；by 是 body 空间的行号（0 = 标题栏最上一行，TH-1 = 分隔线那一行）。
+   注意第 0 行现在是发丝边框（见 SkyPaintChromeSized 的 d > -1 判据），所以高光
+   落在第 1 行 —— 视觉上就是"边框 + 紧贴内侧一道受光"。 */
 static inline uint32_t sky_title_fill(int32_t by, int32_t TH) {
     const uint32_t t = SkyRGBTitle();
     float k;
-    if (by <= 0)          k = 1.18f;              /* 顶边 1px 高光 */
+    if (by <= 1)          k = 1.18f;              /* 紧贴边框的 1px 高光 */
     else if (by >= TH - 2) k = 0.93f;             /* 紧贴分隔线的最暗行 */
     else {
         const float u = (float)by / (float)(TH - 2);   /* 0..1 */
@@ -175,39 +177,48 @@ void SkyPaintChromeSized(FrameBuffer *wb, int32_t surfW, int32_t surfH,
             float bx = (float)(x - M);
             uint32_t idx = (uint32_t)y * (uint32_t)SW + (uint32_t)x;
 
-            /* 1) body coverage from the SDF (1px anti-aliasing band) */
-            float d = rounded_sdf(bx - HW, by - HH, RX, RY, R);
+            /* 1) body coverage from the SDF (1px anti-aliasing band).
+               取样点必须是**像素中心** (bx+0.5, by+0.5)。原来在整数格点上取样,
+               直边上 d 恒为 0/-1/-2…, 于是 "d > -1" 的发丝边框在直边上**一个
+               像素都画不出来**, 只有圆角弧上 d 落到 (-1,-0.5] 的零星像素会命中
+               —— 整圈边框退化成几十个散点 (实测整帧只有 50 个边框色像素, 而
+               周长应有 ~2000), 并且边缘像素是 50% 透明, 轮廓整体发"毛"。
+               改成像素中心后直边上 d 恒为 -0.5/-1.5/…, 边框恰好 1px 且连续。 */
+            float d = rounded_sdf(bx + 0.5f - HW, by + 0.5f - HH, RX, RY, R);
             float cov;
             if (d <= -0.5f)     cov = 1.f;
             else if (d >= 0.5f) cov = 0.f;
             else                cov = 0.5f - d;
 
+            /* 2) 填充色只判一次, 不透明像素和抗锯齿像素共用。旧代码两个分支
+               各判各的 (抗锯齿分支根本没有边框项), 边缘像素与内侧像素颜色
+               不一致, 轮廓上因此有杂色。 */
+            uint32_t fill;
+            if (d > -1.0f)                 fill = SkyRGBBorder();   /* hairline */
+            else if ((int32_t)by == TH-1)  fill = SkyRGBSeparator();     /* separator*/
+            else if (by < (float)TH)       fill = sky_title_fill((int32_t)by, TH);
+            else                           fill = paperRGB;       /* client paper */
+
             /* Common case — strictly inside: opaque body, skip the shadow's
-               second sqrt entirely. Pick the flat fill for this scanline. */
+               second sqrt entirely. */
             if (cov >= 1.f) {
-                uint32_t fill;
-                if (d > -1.0f)                fill = SkyRGBBorder();   /* hairline */
-                else if ((int32_t)by == TH-1) fill = SkyRGBSeparator();      /* separator*/
-                else if (by < (float)TH)      fill = sky_title_fill((int32_t)by, TH);
-                else                          fill = paperRGB;       /* client paper */
                 out[idx] = 0xFF000000u | (fill & 0x00FFFFFFu);
                 continue;
             }
 
-            /* 2) soft shadow: distance to the body box shifted down-right */
-            float ds = rounded_sdf(bx - (HW + SH_OX), by - (HH + SH_OY), RX, RY, R);
+            /* 3) soft shadow: distance to the body box shifted down-right */
+            float ds = rounded_sdf(bx + 0.5f - (HW + SH_OX),
+                                   by + 0.5f - (HH + SH_OY), RX, RY, R);
             float sh = 0.f;
             if (ds < SH_RANGE) {
                 float t = sky_clamp01(1.f - ds / SH_RANGE);
                 sh = SH_MAX * t * t;             /* quadratic, soft tail     */
             }
 
-            /* 3) composite body over the black shadow over transparent */
+            /* 4) composite body over the black shadow over transparent */
             float aOut = cov + sh * (1.f - cov);
             if (aOut <= 0.003f) { out[idx] = 0; continue; }
 
-            uint32_t fill = (by < (float)TH) ? sky_title_fill((int32_t)by, TH)
-                                             : paperRGB;
             uint32_t fr = (fill >> 16) & 0xFF, fg = (fill >> 8) & 0xFF, fb = fill & 0xFF;
             /* shadow is pure black, so out_rgb = fill*cov / aOut */
             uint32_t oa = (uint32_t)(aOut * 255.f + 0.5f);
@@ -316,10 +327,12 @@ uint64_t SpawnWindowedApp(FrameBuffer *Fb, const char* elf, const char* title,
     }
     (void)proto_src;
 
-    /* Inner content-area origin inside the ARGB surface. */
-    const uint32_t contentX = SKYWIN_SHADOW;
+    /* Inner content-area origin inside the ARGB surface.
+       左右各内缩 SKYWIN_CONTENT_INSET: body 最外 1px 是 chrome 的发丝边框,
+       内容区若等于 body 宽度, 客户端一填底色就把左右两条边框盖掉。 */
+    const uint32_t contentX = SKYWIN_SHADOW + SKYWIN_CONTENT_INSET;
     const uint32_t contentY = SKYWIN_SHADOW + SKYWIN_TITLE_H;
-    const uint32_t contentW = bodyW;
+    const uint32_t contentW = bodyW - 2u * SKYWIN_CONTENT_INSET;
     const uint32_t contentH = bodyH - SKYWIN_TITLE_H - SkyWinRadius();
     uint64_t content_off =
         ((uint64_t)contentY * surfW + contentX) * sizeof(uint32_t);

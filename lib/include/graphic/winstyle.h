@@ -66,9 +66,15 @@ extern "C" {
 #define SKYWIN_BODY_Y      SKYWIN_SHADOW
 
 /* ---- terminal content area, expressed in SURFACE coordinates ----------- */
-#define SKYWIN_CONTENT_X   SKYWIN_SHADOW
+/* 客户端内容区左右各内缩 1px: body 最外一圈 1px 是 chrome 画的发丝边框
+   (SkyPaintChromeSized 里 d > -1 的那一圈)。内容区原本等于整个 body 宽度,
+   客户端一填底色就把左右两条边框盖掉 —— 窗口只剩上下边有边框, 两侧是"裸"的。
+   内缩后边框四边完整, 客户端只是少 2px 可画宽度 (客户端只读协议页, 不假设
+   contentW == bodyW)。 */
+#define SKYWIN_CONTENT_INSET 1u
+#define SKYWIN_CONTENT_X   (SKYWIN_SHADOW + SKYWIN_CONTENT_INSET)
 #define SKYWIN_CONTENT_Y   (SKYWIN_SHADOW + SKYWIN_TITLE_H)
-#define SKYWIN_CONTENT_W   (SKYWIN_W)
+#define SKYWIN_CONTENT_W   (SKYWIN_W - 2u * SKYWIN_CONTENT_INSET)
 /* The terminal paper is a plain OPAQUE rectangle, so it stops RADIUS rows
    short of the body's bottom edge: otherwise it would paint over the rounded
    bottom corners and square them off. The WM owns those final rows and rounds

@@ -7,6 +7,7 @@
 #include <klib/kio.h>
 #include <acpi/madt.h>
 #include <arch/x86_64/smp/smp.h>
+#include <arch/x86_64/smp/cpu_offline.h>
 #include <arch/x86_64/dosvm/dosvm_contract.h>
 
 static volatile uint64_t lapic_address = 0;
@@ -101,7 +102,7 @@ namespace LAPIC{
            0xF0 = DOSVM_IPI_VEC 是专门唤醒该核做 long->real->long 往返的
            向量, 由 Tier1 用 16 位安全的 handler 处理, 必须放行。 */
         const uint32_t vector = dat & 0xFFu;
-        if (vector != DOSVM_IPI_VEC && dosvm_lapic_offline(id)) return;
+        if (vector != DOSVM_IPI_VEC && smp_lapic_is_offline(id)) return;
 
         if (x2apic) {
             LAPIC::Write(0x300, ((uint64_t)id << 32) | dat);

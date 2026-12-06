@@ -54,6 +54,9 @@ static volatile uint64_t g_stat_rx_burst_calls = 0;  // 轮询次数
 static spinlock_t g_tx_lock = 0;                 // 多核 TX 串行化 (共享 bounce + TDT)
 static volatile uint32_t g_tx_lock_slow_logs;
 static volatile uint32_t g_rx_slow_logs;
+/* PollRX 慢路径快照: IRQ 里只记数, 由 lwIP 线程取走并打印 (见 PollRXTakeSlow) */
+static volatile uint64_t g_rx_slow_max_ms;
+static volatile uint32_t g_rx_slow_burst;
 
 uint32_t DiagIRQCount() { return g_irq_count; }
 uint32_t DiagRXPkts() { return g_rx_pkts; }
@@ -170,18 +173,29 @@ void PollRX(void) {
     __atomic_add_fetch(&g_stat_rx_burst_calls, 1, __ATOMIC_RELAXED);
     rx_arm_advance();
     /* 关中断收包时长诊断: >5ms 说明回调/分配在 IRQ-off 下跑太久，
-       会直接拖住本核定时器（与掉帧/锁等待同源）。 */
+       会直接拖住本核定时器（与掉帧/锁等待同源）。
+       注意: 这里**只记数, 不打印**。本函数会在 IRQ 里跑 (irq_handler →
+       PollRX), 打印要抢 ptf_lock; 而持锁者可能正是被本中断打断的那个上下文,
+       于是中断处理程序在自己持有的锁上永旋 —— 整机骤停且看门狗也在中断里
+       打印, 连告警都没有。诊断改由 lwIP 线程调 PollRXTakeSlow 取走。 */
     {
         uint64_t el = PIT::MonotonicMS() - rx_t0;
         if (el > 5u) {
-            uint32_t lg = __atomic_fetch_add(&g_rx_slow_logs, 1u,
-                                             __ATOMIC_RELAXED);
-            if (lg < 8u)
-                kerrorln("[e1000] PollRX %llu ms burst=%u cpu=%u",
-                         (unsigned long long)el, (unsigned)burst,
-                         this_cpu() ? (unsigned)this_cpu()->id : 0u);
+            __atomic_add_fetch(&g_rx_slow_logs, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_rx_slow_max_ms, el, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_rx_slow_burst, burst, __ATOMIC_RELAXED);
         }
     }
+}
+
+/* 取走并清空 PollRX 慢路径计数 (线程上下文调用, 返回本次区间内的慢轮询次数) */
+uint32_t PollRXTakeSlow(uint64_t *max_ms, uint32_t *last_burst) {
+    uint32_t n = __atomic_exchange_n(&g_rx_slow_logs, 0u, __ATOMIC_ACQ_REL);
+    if (n) {
+        if (max_ms)     *max_ms     = __atomic_load_n(&g_rx_slow_max_ms, __ATOMIC_RELAXED);
+        if (last_burst) *last_burst = __atomic_load_n(&g_rx_slow_burst, __ATOMIC_RELAXED);
+    }
+    return n;
 }
 
 void RecycleRx(uint32_t idx) {

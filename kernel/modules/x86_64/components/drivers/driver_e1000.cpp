@@ -80,5 +80,10 @@ KCOMPONENT_EXPORT_RAW(driver_e1000, poll_rx, "_ZN5E10006PollRXEv",
     &E1000::PollRX, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 KCOMPONENT_EXPORT_RAW(driver_e1000, get_stats, "_ZN5E10008GetStatsEv",
     &E1000::GetStats, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+/* PollRX 慢路径计数由线程上下文取走（IRQ 里只记数不打印，见 e1000.h:118）。
+ * 漏掉这条导出会让 kernel.net.lwip 在 prepare 阶段 unresolved symbol 而起不来。 */
+KCOMPONENT_EXPORT_RAW(driver_e1000, poll_rx_take_slow,
+    "_ZN5E100014PollRXTakeSlowEPmPj",
+    &E1000::PollRXTakeSlow, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 
 KCOMPONENT_END(driver_e1000)

@@ -303,6 +303,22 @@ static void lwip_thread(void) {
             sys_check_timeouts();
             dhcp_coarse_tmr();
             last_coarse = now;
+
+            /* PollRX 慢路径诊断: 原来在 IRQ 里直接 kerrorln —— 中断里抢
+               ptf_lock, 持锁者若正是被该中断打断的上下文就自锁骤停。现在
+               IRQ 只记数, 由本线程取走补打 (线程上下文打印是安全的)。 */
+            {
+                static uint32_t rx_slow_printed = 0;
+                uint64_t slow_ms = 0;
+                uint32_t slow_burst = 0;
+                uint32_t n = E1000::PollRXTakeSlow(&slow_ms, &slow_burst);
+                if (n && rx_slow_printed < 8u) {
+                    rx_slow_printed++;
+                    kerrorln("[e1000] PollRX slow %llu ms burst=%u (x%u, deferred from IRQ)",
+                             (unsigned long long)slow_ms, (unsigned)slow_burst,
+                             (unsigned)n);
+                }
+            }
         }
         if (now - last_fine >= 500) {
             dhcp_fine_tmr();

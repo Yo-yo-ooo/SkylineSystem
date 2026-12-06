@@ -225,11 +225,26 @@ namespace Serial
            printf 的 ptf_lock 时被调用的 —— 一旦 UART 不再报 THRE, 本核会
            永远占着这把锁, 而其它核只要一动 printk 就全体卡死, 整机表现为
            "日志在一行的中间突然全停" (实测停在 "[lw" 处)。
-           改成有界等待: 超时就照写 (最坏丢一个字符), 绝不让整机陪着等。 */
+           改成有界等待: 超时就照写 (最坏丢一个字符), 绝不让整机陪着等。
+           界用 TSC 定而不是迭代次数: 一次 inb 在 QEMU TCG 下 ~1us, 原来的
+           2e6 次迭代等于**两秒一个字符** —— 持锁者卡这么久, 其它核一打印
+           就全堵死, 观感同样是整机骤停。20e6 cycles ≈ 7ms @3GHz, 远大于
+           16 字节 FIFO 在 115200 波特下排空所需的 ~1.4ms, 正常负载不会丢
+           字符; 真卡死时也只丢字符, 不拖垮整机。 */
+#if defined(__x86_64__)
+        uint32_t lo, hi;
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        const uint64_t t0 = ((uint64_t)hi << 32) | lo;
+        while (!_CanWrite()) {
+            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            if (unlikely((((uint64_t)hi << 32) | lo) - t0 > 20000000ULL)) break;
+        }
+#else
         uint64_t spins = 0;
         while (!_CanWrite()) {
-            if (unlikely(++spins > 2000000ULL)) break;
+            if (unlikely(++spins > 20000ULL)) break;
         }
+#endif
         Soutb(0, chr);
     }
 

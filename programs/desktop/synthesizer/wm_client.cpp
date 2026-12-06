@@ -55,10 +55,14 @@ static bool rz_client_surface(WmClient* c, int32_t pitch, int32_t rows) {
 static void rz_mirror(uint32_t* dst, int32_t dstPitch, int32_t dx, int32_t dy,
                       int32_t bodyW, int32_t bodyH, const WmClient* c) {
     const int32_t srcPitch   = (int32_t)c->place.w;      /* spawn surface width */
-    const int32_t srcContentW = (int32_t)(c->place.w - 2u * SKYWIN_SHADOW);
+    /* 内容区左右各内缩 SKYWIN_CONTENT_INSET: body 最外 1px 是 chrome 的发丝
+       边框, 镜像若从 body 左缘开始、宽度取整个 body, 就会把两侧边框盖掉。 */
+    const int32_t inset      = (int32_t)SKYWIN_CONTENT_INSET;
+    const int32_t srcContentW = (int32_t)(c->place.w - 2u * SKYWIN_SHADOW) - 2 * inset;
     const int32_t srcContentH = (int32_t)(c->place.h - 2u * SKYWIN_SHADOW)
                                 - (int32_t)SKYWIN_TITLE_H - (int32_t)SkyWinRadius();
-    int32_t cw = bodyW, ch = bodyH - (int32_t)SKYWIN_TITLE_H - (int32_t)SkyWinRadius();
+    int32_t cw = bodyW - 2 * inset;
+    int32_t ch = bodyH - (int32_t)SKYWIN_TITLE_H - (int32_t)SkyWinRadius();
     if (cw > srcContentW) cw = srcContentW;
     if (ch > srcContentH) ch = srcContentH;
     if (cw <= 0 || ch <= 0) return;
@@ -66,8 +70,8 @@ static void rz_mirror(uint32_t* dst, int32_t dstPitch, int32_t dx, int32_t dy,
     const uint32_t* src = (const uint32_t*)c->place.desk_surf;
     for (int32_t r = 0; r < ch; r++) {
         const uint32_t* sp = src + (uint64_t)(SKYWIN_SHADOW + SKYWIN_TITLE_H + r)
-                                   * (uint32_t)srcPitch + SKYWIN_SHADOW;
-        uint32_t* dp = dst + (uint64_t)(dy + r) * (uint32_t)dstPitch + dx;
+                                   * (uint32_t)srcPitch + SKYWIN_SHADOW + inset;
+        uint32_t* dp = dst + (uint64_t)(dy + r) * (uint32_t)dstPitch + dx + inset;
         memcpy(dp, sp, (size_t)cw * sizeof(uint32_t));
     }
 }

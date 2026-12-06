@@ -29,7 +29,7 @@
 #include <pdef.h>
 #include <klib/stallwatch.h>
 #include <klib/kprintf.h>
-#include <arch/x86_64/dosvm/dosvm_contract.h>
+#include <arch/x86_64/smp/cpu_offline.h>
 
 #include <arch/x86_64/schedule/sched_internal.h>
 #include <arch/x86_64/pmu/pmu.h>
@@ -346,7 +346,7 @@ extern "C" int32_t SchedCtlTestIpi(uint32_t cpu_id)
     if (cpu_id >= MAX_CPU || cpu_id > (uint32_t)smp_last_cpu)
         return -22;
     cpu_t *target = smp_cpu_list[cpu_id];
-    if (!target || dosvm_core_is_offline(cpu_id))
+    if (!target || cpu_is_offline(cpu_id))
         return -22;
     g_sched_ipi_sent_tsc[cpu_id] = sced_rdtsc();
     __atomic_store_n(&g_sched_ipi_pending[cpu_id], 1u, __ATOMIC_RELEASE);
@@ -466,7 +466,7 @@ cpu_t *get_lw_cpu(cpu_t *ref_cpu) {
         if (unlikely(cpu == nullptr)) continue;
         /* Tier0 / dosvm: 下线核的 runqueue 在往返窗口内不得被选中,
            否则新线程/新进程会被塞进一个暂时不能调度的核。 */
-        if (unlikely(dosvm_core_is_offline((uint32_t)i))) continue;
+        if (unlikely(cpu_is_offline((uint32_t)i))) continue;
         if (ref_cpu && cpu_simd_mask(cpu) != ref_mask) continue;
         if (unlikely(!lw_cpu)) { lw_cpu = cpu; continue; }
         uint64_t current_weight = cpu->total_weight + (cpu->current_thread ? cpu->current_thread->weight : 0);
@@ -655,7 +655,7 @@ namespace Schedule {
                     /* Tier0 / dosvm: 下线核的 runqueue 在切换窗口内不得
                        被碰 (trylock / rb_last / RemoveFromQueue 都会摸
                        它的队列结构), 也不该从它身上偷任务。 */
-                    if (unlikely(dosvm_core_is_offline(i))) continue;
+                    if (unlikely(cpu_is_offline(i))) continue;
                     if (pass == 0 && cpu_simd_mask(victim) != my_mask) continue;
                     if (unlikely(!atomic_load_1(&victim->has_surplus, ATOMIC_RELAXED))) continue;
 
@@ -755,7 +755,7 @@ namespace Schedule {
                 if (likely(i < last)) PREFETCH_R(smp_cpu_list[i + 1]);
                 if (unlikely(!other || other == cpu)) continue;
                 /* Tier0 / dosvm: 不把线程主动推送到已下线核的 runqueue。 */
-                if (unlikely(dosvm_core_is_offline((uint32_t)i))) continue;
+                if (unlikely(cpu_is_offline((uint32_t)i))) continue;
                 uint64_t ow = other->total_weight + (other->current_thread ? other->current_thread->weight : 0);
                 if (ow < my_weight && ow < target_weight) {
                     if (cpu_simd_mask(other) == my_mask) { target = other; target_weight = ow; }
@@ -833,7 +833,7 @@ namespace Schedule {
                 /* Tier0 / dosvm: 目标若在选核之后才被置为离线, 这里再
                    兜一次, 不发 64 位语义 SCHED_VEC (底层也会丢)。 */
                 if (tcurr == target->idle_thread &&
-                    !dosvm_core_is_offline(target->id)) {
+                    !cpu_is_offline(target->id)) {
                     LAPIC::IPI(target->lapic_id, SCHED_VEC);
                 }
             }
@@ -1266,7 +1266,7 @@ namespace Schedule {
         /* Tier0 / dosvm: 唤醒已下线核没有意义 (IPI 会被底层丢弃), 而且会
            在摘核窗口里设置 need_resched_flags / 让线程继续绑在该核上。
            在源头返回, 等 dosvm_core_online() 后再正常调度。 */
-        if (unlikely(dosvm_core_is_offline(cpu_num))) return;
+        if (unlikely(cpu_is_offline(cpu_num))) return;
 
         thread_t *curr = __atomic_load_n(&cpu->current_thread, __ATOMIC_ACQUIRE);
         if (unlikely(!curr || curr == cpu->idle_thread)) {
@@ -1388,10 +1388,10 @@ namespace Schedule {
             /* Tier0 / dosvm: Resume 是全局唤醒广播, 逐核跳过已下线核,
                不能把 64 位语义 SCHED_VEC 投给正在 real mode 的核。 */
             if (likely(c && (uint32_t)i != cur_cpu->id) &&
-                likely(!dosvm_core_is_offline(c->id)))
+                likely(!cpu_is_offline(c->id)))
                 LAPIC::IPI(c->lapic_id, SCHED_VEC);
         }
-        if (likely(!dosvm_core_is_offline(cur_cpu->id))) {
+        if (likely(!cpu_is_offline(cur_cpu->id))) {
             LAPIC::IPI(cur_cpu->lapic_id, SCHED_VEC);
             /* PAUSE() 停掉了本核 LAPIC timer；自 IPI 与 StopTimer 竞争或
                被合并时可能丢失，导致该核从此没有 SCHED_VEC。补一次本地

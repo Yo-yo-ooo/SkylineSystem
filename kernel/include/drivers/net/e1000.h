@@ -115,6 +115,9 @@ void SetInputCallback(InputFn fn, void *arg);
 void GetMAC(uint8_t out[6]);
 bool LinkUp();
 void PollRX(void);         // 轮询收包 (lwIP 线程/IRQ 共用)
+/* 取走 PollRX 慢路径 (>5ms) 计数: IRQ 里只记数不打印 (打印会抢 ptf_lock,
+   持锁者可能正是被该中断打断的上下文 → 自锁骤停), 由线程上下文补打。 */
+uint32_t PollRXTakeSlow(uint64_t *max_ms, uint32_t *last_burst);
 /* 零拷贝: 消费方调用 RecycleRx 归还缓冲 (按描述符索引重新武装) */
 void RecycleRx(uint32_t idx);
 

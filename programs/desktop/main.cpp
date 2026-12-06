@@ -712,7 +712,9 @@ static void wm_mirror_content(uint32_t* dst, int32_t dstPitch,
                               int32_t dx, int32_t dy,
                               int32_t bodyW, int32_t bodyH,
                               const uint32_t* normSurf) {
-    int32_t cw = bodyW;
+    /* 内容区左右各内缩 SKYWIN_CONTENT_INSET: 两侧 1px 留给 chrome 的发丝边框,
+       否则镜像会把边框盖掉 (dst 侧同样内缩)。 */
+    int32_t cw = bodyW - 2 * (int32_t)SKYWIN_CONTENT_INSET;
     if (cw > (int32_t)SKYWIN_CONTENT_W) cw = (int32_t)SKYWIN_CONTENT_W;
     int32_t ch = bodyH - (int32_t)SKYWIN_TITLE_H - SkyWinRadius();
     if (ch > SkyWinContentH()) ch = SkyWinContentH();
@@ -721,7 +723,8 @@ static void wm_mirror_content(uint32_t* dst, int32_t dstPitch,
         const uint32_t* sp = normSurf
             + (uint64_t)((int32_t)SKYWIN_CONTENT_Y + r) * SKYWIN_SURF_W
             + SKYWIN_CONTENT_X;
-        uint32_t* dp = dst + (uint64_t)(dy + r) * (uint32_t)dstPitch + dx;
+        uint32_t* dp = dst + (uint64_t)(dy + r) * (uint32_t)dstPitch
+                     + dx + (int32_t)SKYWIN_CONTENT_INSET;
         memcpy(dp, sp, (size_t)cw * sizeof(uint32_t));
     }
 }

@@ -11,7 +11,7 @@
 #include <klib/kio.h>
 #include <arch/x86_64/schedule/sched.h>
 #include <arch/x86_64/pit/pit.h>   /* WaitAcks 墙钟封顶 */
-#include <arch/x86_64/dosvm/dosvm_contract.h>
+#include <arch/x86_64/smp/cpu_offline.h>
 
 #ifndef container_of
 #define container_of(ptr, type, member) \
@@ -392,7 +392,7 @@ namespace VMM {
                否则这一票 ACK 永远收不回来, WaitAcks 必然等满 100ms 超时
                并刷 KERR —— 即"跳过该核导致 ACK 记账失衡"。
                LAPIC::IPI 底层也会丢, 但记账必须在源头就对上。 */
-            if (unlikely(!t) || dosvm_core_is_offline(t->id)) return;
+            if (unlikely(!t) || cpu_is_offline(t->id)) return;
 
             /* 空地址集 + type 1: 没有可下发的请求。
                必须在**递增 shootdown_acks 之前**返回, 否则就是纯粹的记账泄漏:
@@ -482,7 +482,7 @@ namespace VMM {
                             /* Tier0 / dosvm: 对已下线核重发 64 位语义
                                TLB_FLUSH_VEC 既无意义也危险 (底层同样会
                                丢弃), 直接在源头跳过。 */
-                            if (dosvm_core_is_offline(ci)) continue;
+                            if (cpu_is_offline(ci)) continue;
                             LAPIC::IPI(tc->lapic_id, TLB_FLUSH_VEC);
                         }
                     }
@@ -550,7 +550,7 @@ namespace VMM {
                     cpu_t* t = smp_cpu_list[id];
                     /* Tier0 / dosvm: 在 fn(t) 之前跳过下线核; BatchCommit
                        的 want_ack=true 目标若被漏过会直接造成 ACK 失衡。 */
-                    if (likely(t) && !dosvm_core_is_offline(id)) fn(t);
+                    if (likely(t) && !cpu_is_offline(id)) fn(t);
                 }
             }
         }
@@ -591,7 +591,7 @@ namespace VMM {
                 /* Tier0 / dosvm: 同步 fence 的每个目标都要在 SendTarget
                    之前跳过下线核, 保证 shootdown_acks 只对真会回 ACK 的核
                    计数 (SendTarget 内部还有一道同样的检查防并发置位)。 */
-                if (dosvm_core_is_offline((uint32_t)i)) continue;
+                if (cpu_is_offline((uint32_t)i)) continue;
                 SendTarget(t, pm, 2, nullptr, 0, true);
             }
             WaitAcks(me);

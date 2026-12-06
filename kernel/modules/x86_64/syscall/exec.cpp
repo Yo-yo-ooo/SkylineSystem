@@ -10,7 +10,7 @@
 #include <fs/fc.h>          // fd_manager_destroy
 #include <elf/elf_image.h>  // kelf_read_file / kelf_validate_image
 #include <arch/x86_64/cpu/smap.h>   // SmapGuard for direct user access
-#include <arch/x86_64/dosvm/dosvm_contract.h>
+#include <arch/x86_64/smp/cpu_offline.h>
 
 extern int has_rdrand(void);
 extern uint64_t rdrand64_retry(int retries);
@@ -501,7 +501,7 @@ uint64_t sys_launch(uint64_t pid, GENERATE_IGN5()){
     /* Tier0 / dosvm: 在下线核上 launch 会让进程入队到一个暂时不能调度
        的核, 而唤醒 IPI 又被底层过滤掉。get_lw_cpu() 已跳过下线核, 这里
        再兜一次并发置位; 此时 proc 仍在 NOT_RUNQ 树里, -EBUSY 可重试。 */
-    if (dosvm_core_is_offline(cpu->id)) return -EBUSY;
+    if (cpu_is_offline(cpu->id)) return -EBUSY;
 
     thread_t *thread = nullptr;
     proc_t *proc = nullptr;
@@ -569,7 +569,7 @@ uint64_t sys_launch(uint64_t pid, GENERATE_IGN5()){
     // 唤醒目标 CPU:"塞进队列"和"CPU 知道要跑它"是两件事
     /* Tier0 / dosvm: 离线核不收 64 位语义 SCHED_VEC (底层也会丢)。
        同核的 int $SCHED_VEC 是本地软中断, 不经过 LAPIC::IPI, 保留。 */
-    if (cpu != me && !dosvm_core_is_offline(cpu->id))
+    if (cpu != me && !cpu_is_offline(cpu->id))
         LAPIC::IPI(cpu->lapic_id, SCHED_VEC);
     else if (cpu == me)
         asm volatile("int %0" :: "i"(SCHED_VEC));
