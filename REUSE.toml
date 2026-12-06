@@ -102,6 +102,7 @@ path = [
     "res/scripts/test/golden.txt",
     "lib/include/stdcpp/README",
     "_qemu_doom_ingame.png",
+    "tests/pmu/qemu-8.2.2-tcg-pmu.patch",
 ]
 SPDX-FileCopyrightText = "2026 Yo-yo-ooo"
 SPDX-License-Identifier = "MIT"
