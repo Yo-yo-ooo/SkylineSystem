@@ -4,7 +4,7 @@
 /*
  * time.h — ISO C 时间头 (SkylineSystem 用户态 libc)
  *
- * 只提供内嵌 Lua 5.4 需要的最小集合:
+ * 只提供 LuaJIT 需要的最小集合:
  *   time()      用户态 syscall SYSCALL_TIME(17) 读 RTC, 返回 UTC epoch 秒
  *   difftime()  ISO C 差值 (double)
  *   clock()     用户态 syscall SYSCALL_MONOTONIC_MS(27) 毫秒单调时钟

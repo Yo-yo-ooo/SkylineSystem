@@ -2,7 +2,7 @@
 //SPDX-License-Identifier: MIT
 
 /*
- * lib/stdc/string_extra.c — 内嵌 Lua 5.4 需要、str.c/memory.c 里缺失的
+ * lib/stdc/string_extra.c — LuaJIT 需要、str.c/memory.c 里缺失的
  * ISO C 字符串函数。
  *
  * 覆盖: memchr / strstr / strspn / strcspn / strrchr / strpbrk /

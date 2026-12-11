@@ -22,7 +22,7 @@
  *   - longjmp 不返回 (noreturn)。
  *
  * 注意: 这里只有"调用环境", 不保存/恢复信号掩码 (ISO C 语义; POSIX 的
- * sigsetjmp 不在本仓库范围内)。Lua 5.4 在未定义 LUA_USE_POSIX 时走
+ * sigsetjmp 不在本仓库范围内)。LuaJIT 在 LUAJIT_OS_OTHER 下走
  * plain setjmp/longjmp 路径, 与本实现完全匹配。
  */
 

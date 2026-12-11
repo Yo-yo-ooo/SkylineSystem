@@ -59,6 +59,8 @@ FLAG_HAS_WAD = 1 << 0
 FIXED_ENTRIES = [
     ("boot/kernel", "kernel/bin-x86_64/kernel"),
     ("lib/libsky.so", "lib/bin/libsky.so"),
+    # 桌面主题脚本的解释器（desktop.elf 的 DT_NEEDED 之一）。
+    ("lib/luajit.so", "lib/bin/luajit.so"),
     ("config/desktop.lua", "programs/desktop/desktop.lua"),
     ("boot/limine/limine.conf", "res/limine.conf"),
     ("boot/limine/limine-bios.sys", "limine-binary/limine-bios.sys"),

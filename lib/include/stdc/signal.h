@@ -6,7 +6,7 @@
  *
  * 现状: 用户态没有异步信号投递机制, signal()/raise() 不实现。
  * 本头文件提供 ISO C 要求的 sig_atomic_t 与标准信号编号/处理器常量,
- * 足够让需要 <signal.h> 的第三方代码 (例如 Lua 5.4 的 lstate.h,
+ * 足够让需要 <signal.h> 的第三方代码 (例如 LuaJIT 的 lstate.h,
  * 它只需要 sig_atomic_t) 正常编译。
  */
 

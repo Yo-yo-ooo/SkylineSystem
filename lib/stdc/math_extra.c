@@ -2,7 +2,7 @@
 //SPDX-License-Identifier: MIT
 
 /*
- * lib/stdc/math_extra.c — 内嵌 Lua 5.4 需要、math.c 里缺少的 C99 math 函数。
+ * lib/stdc/math_extra.c — LuaJIT 需要、math.c 里缺少的 C99 math 函数。
  *
  * 覆盖: asin / log2 / log10 / sinh / cosh / tanh / frexp / ldexp / modf。
  *

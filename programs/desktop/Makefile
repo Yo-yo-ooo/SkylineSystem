@@ -23,11 +23,18 @@ LDFLAGS := -entry=_start -static -nostdlib -m elf_x86_64 -z noexecstack
 
 CFLAGS := -nostdlib -nostdinc \
     -I../../ablib/freestndchdrs/$(BUILD_ARCH)/include \
-    -I./include -I. -I./lua -I../../lib/include/stdc -I../../lib/include -I../../lib/include/base/arch/$(BUILD_ARCH) \
+    -I./include -I. -I../../lib/include/stdc -I../../lib/include -I../../lib/include/base/arch/$(BUILD_ARCH) \
+    -I../../lib/luajit/src \
     -ffreestanding -fshort-wchar -mno-red-zone \
     -fno-omit-frame-pointer -fno-exceptions \
     -ffunction-sections -fdata-sections -O2 -m64 -static -g3 \
     -Wall -Wextra   # 与 lib 看齐
+
+# Lua 解释器不在本目录了: programs/desktop/lua/ (Lua 5.4 源码) 已删除,
+# 改用 lib/bin/luajit.so (LuaJIT 2.1, 独立编译的共享库)。头文件在
+# lib/luajit/src (luajit.h 由 lib/luajit/Makefile 生成到那里)。
+# 必须排在 DYNLIB 之后: dynprog.mk 用它往链接命令行里追加 -l:luajit.so。
+DYN_EXTRA_LIBS := -l:luajit.so
 
 
 CXXFLAGS := $(CFLAGS) -std=gnu++20 -fno-threadsafe-statics 

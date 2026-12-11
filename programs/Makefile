@@ -53,7 +53,17 @@ all: ../res/saf/saf-make
 	    exit 1; \
 	fi
 
-	@# 自检: 镜像里的 /mp/desktop.elf 必须是动态链接版 (NEEDED libsky.so)。
+	@# LuaJIT 共享库: desktop.elf 的 DT_NEEDED 里有 luajit.so (桌面主题脚本的
+	@# 解释器), 内核加载器同样按 /mp/<SONAME> 读它。缺了桌面会直接起不来
+	@# (luaL_newstate 解析不到符号 -> [dynlink] ... unresolved)。
+	@if [ -f ../lib/bin/luajit.so ]; then \
+	    e2cp ../lib/bin/luajit.so $(DISK_IMG):/ && echo "luajit.so -> image"; \
+	else \
+	    echo "ERROR: ../lib/bin/luajit.so 不存在 —— 先 'make -C lib' (或直接 'make cm')"; \
+	    exit 1; \
+	fi
+
+	@# 自检: 镜像里的 /mp/desktop.elf 必须是动态链接版 (NEEDED libsky.so + luajit.so)。
 	@# 内核按固定路径加载它, 混淆静态/动态会让"改了半天没生效"这种问题重现。
 	@if [ -f $(DISK_IMG) ]; then \
 	    if e2cp $(DISK_IMG):/desktop.elf /tmp/_desk_check.elf >/dev/null 2>&1; then \
@@ -61,6 +71,11 @@ all: ../res/saf/saf-make
 	            echo "image desktop.elf: DYNAMIC (NEEDED libsky.so) OK"; \
 	        else \
 	            echo "warning: 镜像里的 desktop.elf 不是动态链接版"; \
+	        fi; \
+	        if readelf -d /tmp/_desk_check.elf 2>/dev/null | grep -q 'luajit.so'; then \
+	            echo "image desktop.elf: NEEDED luajit.so OK"; \
+	        else \
+	            echo "warning: 镜像里的 desktop.elf 没有 NEEDED luajit.so（Lua 解释器没接上）"; \
 	        fi; \
 	    fi; \
 	fi

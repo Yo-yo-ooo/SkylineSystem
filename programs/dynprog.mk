@@ -32,6 +32,10 @@
 # ==============================================================================
 
 DYNLIB      := ../../lib/bin/libsky.so
+# 额外的共享库: 使用方在 `include ../dynprog.mk` **之前**用
+#     DYN_EXTRA_LIBS := -l:luajit.so
+# 声明, 链接时按原顺序追加在 -l:libsky.so 之后。留空则行为与原来完全一致。
+DYN_EXTRA_LIBS ?=
 DYN_LDFLAGS := -entry=_start -pie -m elf_x86_64 -z noexecstack --no-dynamic-linker
 DYN_INIT_S  := ../../lib/base/arch/$(BUILD_ARCH)/init.S
 
@@ -73,16 +77,18 @@ $(PYOBJDIR)/_dyn_init.S.o: $(DYN_INIT_S)
 	$(CC) $(PY_CFLAGS) -c $< -o $@
 
 # 目标文件必须排在 -l 之前, 否则会被 --as-needed 丢掉 (表现为莫名其妙的
-# "undefined reference to `main'")。libsky.so 缺失时给出可操作的提示,
+# "undefined reference to `main'")。依赖的共享库缺失时给出可操作的提示,
 # 而不是让 ld 抛 "cannot find -l:libsky.so"。
 $(DYN_ELF): $(PY_OBJ) Makefile ../dynprog.mk
 	@mkdir -p $(dir $@)
-	@if [ ! -f $(DYNLIB) ]; then \
-	    echo "ERROR: $(DYNLIB) 不存在 —— 先执行 'make -C lib' (或直接 'make cm')"; \
-	    exit 1; \
-	fi
+	@for so in $(DYNLIB) $(patsubst -l:%,../../lib/bin/%,$(DYN_EXTRA_LIBS)); do \
+	    if [ ! -f "$$so" ]; then \
+	        echo "ERROR: $$so 不存在 —— 先执行 'make -C lib' (或直接 'make cm')"; \
+	        exit 1; \
+	    fi; \
+	done
 	@echo "LD(dyn)  $@"
-	$(LD) $(DYN_LDFLAGS) -o $@ $(PY_OBJ) --no-as-needed -L../../lib/bin -l:libsky.so
+	$(LD) $(DYN_LDFLAGS) -o $@ $(PY_OBJ) --no-as-needed -L../../lib/bin -l:libsky.so $(DYN_EXTRA_LIBS)
 
 .PHONY: static
 static: $(STATIC_ELF)

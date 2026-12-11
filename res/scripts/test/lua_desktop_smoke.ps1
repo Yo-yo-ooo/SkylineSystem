@@ -9,9 +9,9 @@
 # WHAT IT PROVES
 #   (1) the desktop process really starts:
 #         [desktop] start: fb=<addr> <w>x<h> psl=<pitch> bufsz=<bytes>
-#   (2) the embedded Lua runtime really ran and got the wallpaper framebuffer
-#       (Lua 5.4 in programs/desktop/lua, glue in programs/desktop/lua_glue.cpp):
-#         [desktop] lua: init (Lua 5.4) wallpaper_fb=<addr> <w>x<h>
+#   (2) the Lua runtime really ran and got the wallpaper framebuffer
+#       (LuaJIT 2.1 in /mp/luajit.so, glue in programs/desktop/lua_glue.cpp):
+#         [desktop] lua: init (LuaJIT 2.1.<relver>) wallpaper_fb=<addr> <w>x<h>
 #         [desktop] lua: source=file|embedded
 #   (3) the desktop theme is configured by Lua:
 #         [desktop] lua: style radius=<n> title=0x...... border=0x......

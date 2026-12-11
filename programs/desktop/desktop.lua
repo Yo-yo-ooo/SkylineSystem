@@ -1,13 +1,14 @@
 -- SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 -- SPDX-License-Identifier: MIT
 -- ============================================================================
--- desktop.lua —— SkylineSystem 桌面主题脚本（内嵌 Lua 5.4 执行）
+-- desktop.lua —— SkylineSystem 桌面主题脚本（由 lib/bin/luajit.so = LuaJIT 2.1 执行）
 -- ----------------------------------------------------------------------------
 -- 桌面启动早期加载本文件（/mp/desktop.lua）；若不存在则使用内嵌兜底脚本。
 --
 -- 预置的壁纸 FrameBuffer 变量：`wallpaper`（同一个 table 也可从 sky.wallpaper 访问）
 --   wallpaper.addr        lightuserdata，ARGB 像素首地址
---   wallpaper.addr_u64    同地址的整数形式
+--   wallpaper.addr_u64    同地址的整数形式（仅供打印/调试；LuaJIT 的数值是 double，
+--                         超过 2^53 的地址会丢精度，绘制一律用 wallpaper.addr）
 --   wallpaper.width       / height          像素
 --   wallpaper.pitch_pixels / pitch_bytes    行跨度（tight pitch）
 --   wallpaper.bpp = 4     wallpaper.format = "ARGB8888"
@@ -26,7 +27,9 @@ local fb = wallpaper
 local w, h = fb.width, fb.height
 sky.log("wallpaper fb: " .. w .. "x" .. h .. " " .. fb.format ..
         " pitch=" .. fb.pitch_bytes .. " bpp=" .. fb.bpp)
-sky.log("wallpaper addr = " .. fb.addr_u64)
+-- LuaJIT 的数值全是 double，直接用 .. 拼一个 64 位地址会变成 1.23e+14 这种
+-- 科学计数法；string.format 的 %X 在 LuaJIT 里走 int64，才拿得到精确地址。
+sky.log(string.format("wallpaper addr = 0x%X", fb.addr_u64))
 
 -- ---- 壁纸：4 段竖向渐变 + 三团径向柔光 ----------------------------------
 -- 渐变逐行一条 hline（768 次调用，实测 ~20ms）；柔光走 wallpaper.glow 原语
@@ -53,10 +56,14 @@ for y = 0, h - 1 do
     local k = span > 0 and ((t - s0[1]) / span) or 0
     if k < 0 then k = 0 elseif k > 1 then k = 1 end
     local c0, c1 = s0[2], s1[2]
-    local r = math.floor(((c0 >> 16) & 0xFF) + (((c1 >> 16) & 0xFF) - ((c0 >> 16) & 0xFF)) * k + 0.5)
-    local g = math.floor(((c0 >> 8)  & 0xFF) + (((c1 >> 8)  & 0xFF) - ((c0 >> 8)  & 0xFF)) * k + 0.5)
-    local b = math.floor(( c0        & 0xFF) + (( c1        & 0xFF) - ( c0        & 0xFF)) * k + 0.5)
-    fb.hline(0, y, w, (r << 16) | (g << 8) | b)
+    -- 解释器是 LuaJIT 2.1 (Lua 5.1 语法)，没有 >> << & | 这些位运算符，
+    -- 颜色拆解全部走 bit.* 库；通道值提到循环体外面算，避免每行 6 次多余调用。
+    local c0r, c0g, c0b = bit.band(bit.rshift(c0, 16), 0xFF), bit.band(bit.rshift(c0, 8), 0xFF), bit.band(c0, 0xFF)
+    local c1r, c1g, c1b = bit.band(bit.rshift(c1, 16), 0xFF), bit.band(bit.rshift(c1, 8), 0xFF), bit.band(c1, 0xFF)
+    local r = math.floor(c0r + (c1r - c0r) * k + 0.5)
+    local g = math.floor(c0g + (c1g - c0g) * k + 0.5)
+    local b = math.floor(c0b + (c1b - c0b) * k + 0.5)
+    fb.hline(0, y, w, bit.bor(bit.lshift(r, 16), bit.lshift(g, 8), b))
 end
 
 -- 径向柔光：glow(cx, cy, 半径, rgb, 最大加色百分比)。衰减 (1 - d²/r²)²，

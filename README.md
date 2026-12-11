@@ -304,20 +304,21 @@ OOM；低内存模式优先 DOOM，桌面应用延迟/独立启动。详见
 - 单一 Limine 镜像（BIOS + UEFI），同时可生成 HDD 镜像；`.ko` 由独立 `modules` 目标构建，
   默认不进入内核链接。
 
-### 3.6 桌面内嵌 Lua：脚本绘制壁纸 + 可编程窗口样式
+### 3.6 桌面 Lua 主题脚本：脚本绘制壁纸 + 可编程窗口样式
 
-桌面（`programs/desktop`）内嵌 Lua 5.4.7（`programs/desktop/lua/`，上游零 patch），
-启动时执行 `/mp/desktop.lua`（缺失时用内嵌兜底脚本）。壁纸 framebuffer 直接交给
-脚本绘制（C++ 只提供 `wallpaper` FrameBuffer 变量与像素原语，不解析渐变/颜色配置）；窗口 chrome
-通过 `sky.set_window_style` 配置。只开放纯计算库与这块壁纸位图，不开放 io/os/package：
+桌面（`programs/desktop`）用 **LuaJIT 2.1**（`lib/luajit/` 源码 → `lib/bin/luajit.so`，
+独立编译的共享库，`DT_NEEDED=libsky.so`）执行 `/mp/desktop.lua`（缺失时用内嵌兜底脚本）。
+壁纸 framebuffer 直接交给脚本绘制（C++ 只提供 `wallpaper` FrameBuffer 变量与像素原语，
+不解析渐变/颜色配置）；窗口 chrome 通过 `sky.set_window_style` 配置。只开放纯计算库与
+这块壁纸位图，不开放 io/os/package：
 
 ```lua
 -- 脚本直接拿到壁纸 FrameBuffer 变量 wallpaper（sky.wallpaper 同对象）
 local fb = wallpaper
 local w, h = fb.width, fb.height
 local top, bottom = 0x102040, 0x7A2F6E
--- ... 每行算插值，然后：
-fb.hline(0, y, w, (r << 16) | (g << 8) | b)
+-- ... 每行算插值，然后（LuaJIT 是 Lua 5.1 语法，位运算走 bit 库）：
+fb.hline(0, y, w, bit.bor(bit.lshift(r, 16), bit.lshift(g, 8), b))
 
 -- 窗口样式
 sky.set_window_style{
@@ -330,7 +331,7 @@ sky.set_window_style{
 ```
 
 - 预置变量 `wallpaper`：`addr/addr_u64`、`width/height`、`pitch_pixels/pitch_bytes/
-  stride`、`bpp/format`，以及 `fill/pixel/hline/vline/rect/size` 方法
+  stride`、`bpp/format`，以及 `fill/pixel/hline/vline/rect/glow/size` 方法
   （`sky.wallpaper` 指向同一 table；`sky.wallpaper_*` 函数形式也保留）；
 - 窗口 chrome 的标题栏/边框/纸面/标题文字/关闭字形/圆角/软阴影从
   `programs/desktop/sky_style.*` 的运行期配置读取，默认值与旧桌面一致；
@@ -624,7 +625,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 | [gui.md](docs/gui.md) | 并行软件合成器、窗口层、光标层、SDF 圆角/阴影与已知缺陷 |
 | [filesystems.md](docs/filesystems.md) | VFS / SAF / lwext4 / FAT / 每 CPU 文件缓存 |
 | [network.md](docs/network.md) | e1000 驱动 + lwIP 移植、DHCP/ping/TCP 与边界 |
-| [lua-desktop.md](docs/lua-desktop.md) | 桌面内嵌 Lua 5.4：预置 `wallpaper` FrameBuffer 变量（addr/width/height/pitch + 绘制方法）、`sky.set_window_style` 窗口主题、标准 C 补充与 QEMU 截图门禁 |
+| [lua-desktop.md](docs/lua-desktop.md) | 桌面 Lua 主题脚本（LuaJIT 2.1，`lib/bin/luajit.so`）：预置 `wallpaper` FrameBuffer 变量（addr/width/height/pitch + 绘制方法）、`sky.set_window_style` 窗口主题、Lua 5.1 语法注意事项、freestanding 构建开关、标准 C 补充与 QEMU 截图门禁 |
 | [desktop-features.md](docs/desktop-features.md) | Setup 安装整个 OS（SKYOS1/LZ4 + mkdir syscall + manifest）、Settings/Lua 主题、Notepad 对话框、开始菜单 + Explorer（readdir syscall 23）、桌面快捷键、命令邮箱、QEMU 验证与 AHCI/ext4 SMP 修复 |
 | [doom-extreme.md](docs/doom-extreme.md) | DOOM_TINY 极限压缩：帧缓冲别名、去 RGBA 副本（省 575KiB）、WAD trim（11.16→9.07MB）、ADPCM 工具、64MiB zone=8 与 RP2040 对照 |
 | [stability-report.md](docs/stability-report.md) · [stability-audit.md](docs/stability-audit.md) | 长稳运行报告与稳定性审计 |

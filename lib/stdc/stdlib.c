@@ -23,3 +23,12 @@ void abort(void) {
 #endif
     __builtin_unreachable();
 }
+
+/* ISO C: exit —— 以给定状态码终止进程, 不返回。
+   用户态没有 atexit 注册表, 也没有需要刷新的 stdio 缓冲, 直接 sys_exit。 */
+void exit(int status) {
+#ifdef __x86_64__
+    sys_exit((uint64_t)status);
+#endif
+    __builtin_unreachable();
+}

@@ -69,15 +69,17 @@ path = [
 SPDX-FileCopyrightText = "ChaN"
 SPDX-License-Identifier = "LicenseRef-FatFs"
 
-# --- flanterm / Lua license texts (vendored) ---------------------------------
+# --- flanterm / LuaJIT license texts (vendored) -------------------------------
 [[annotations]]
 path = ["kernel/include/flanterm/LICENSE"]
 SPDX-FileCopyrightText = "mintsuki and flanterm contributors"
 SPDX-License-Identifier = "BSD-2-Clause"
 
+# 桌面曾内嵌 Lua 5.4 (programs/desktop/lua/, 上游零 patch)；现已改为经
+# lib/bin/luajit.so 调用 LuaJIT 2.1，那份 vendored 源码已从仓库删除。
 [[annotations]]
-path = ["programs/desktop/lua/LICENSE", "programs/desktop/lua/SHA256SUMS"]
-SPDX-FileCopyrightText = "Lua.org, PUC-Rio"
+path = ["lib/luajit/COPYRIGHT", "lib/luajit/README"]
+SPDX-FileCopyrightText = "Mike Pall"
 SPDX-License-Identifier = "MIT"
 
 # --- DOOM / PureDOOM data (vendored) -----------------------------------------

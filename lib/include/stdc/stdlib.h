@@ -20,6 +20,14 @@ void* realloc(void* ptr, size_t size);
    sys_exit(128 + SIGABRT) (=134) —— 与 POSIX shell 的 128+signal 约定一致。 */
 __attribute__((__noreturn__)) void abort(void);
 
+/* ISO C: 以给定状态码终止进程, 不返回。
+   用户态没有 atexit 注册表, flanterm 又是直写显存不经 stdio 缓冲,
+   所以 exit() 与 _Exit() 等价, 直接 sys_exit(status)。 */
+__attribute__((__noreturn__)) void exit(int status);
+
+#define EXIT_SUCCESS 0
+#define EXIT_FAILURE 1
+
 /* 分配器健康自检的**读取入口** (定义在 stdc/allocator/allocator.c)。
    必须用函数而不是直接 extern 变量: 动态链接时用户程序直接引用 libsky.so
    里的全局变量会生成 R_X86_64_COPY —— 主程序 BSS 里多出一份副本, 读到的

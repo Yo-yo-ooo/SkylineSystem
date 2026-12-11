@@ -10,7 +10,7 @@
  *   - 其他 locale 名返回 NULL (未支持)
  *   - localeconv()->decimal_point 恒为 "."
  *
- * Lua 5.4 依赖 lua_getlocaledecpoint() = localeconv()->decimal_point[0]
+ * LuaJIT 依赖 lua_getlocaledecpoint() = localeconv()->decimal_point[0]
  * (luaconf.h), 因此 decimal_point 必须是 struct lconv 的第一个成员。
  */
 

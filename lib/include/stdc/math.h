@@ -49,7 +49,7 @@ double exp(double x);
 double pow(double x, double y);
 double ceil(double x);
 
-/* ---- 内嵌 Lua 5.4 需要的补充函数 (lib/stdc/math_extra.c) ---- */
+/* ---- LuaJIT 需要的补充函数 (lib/stdc/math_extra.c) ---- */
 double asin(double x);
 double log2(double x);
 double log10(double x);

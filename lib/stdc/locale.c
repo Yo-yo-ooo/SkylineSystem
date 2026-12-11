@@ -4,7 +4,7 @@
 /*
  * lib/stdc/locale.c — ISO C locale (目前仅 C/POSIX locale)
  *
- * Lua 5.4 只需要 localeconv()->decimal_point[0] (luaconf.h 的
+ * LuaJIT 只需要 localeconv()->decimal_point[0] (luaconf.h 的
  * lua_getlocaledecpoint), 同时标准要求 setlocale/localeconv 可链接。
  */
 

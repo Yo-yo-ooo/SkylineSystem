@@ -1,11 +1,19 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 //SPDX-License-Identifier: MIT
 /* ============================================================================
- * lua_glue.cpp —— 桌面内嵌 Lua：桌面主题脚本宿主 + wallpaper framebuffer API
+ * lua_glue.cpp —— 桌面 Lua 宿主：主题脚本 + wallpaper framebuffer API
  * ----------------------------------------------------------------------------
+ * 解释器是 **lib/bin/luajit.so**（LuaJIT 2.1，Lua 5.1 语法 + bit 库），
+ * 由内核加载器在加载期按 DT_NEEDED 映射进来，本 TU 只引用 lua_ / luaL_ 系列符号。
+ * LuaJIT 与 Lua 5.4 的差异在这里集中处理：
+ *   - 没有 luaL_newlib / luaL_requiref（5.2+ API），建表与开库手工做；
+ *   - 没有 utf8 库，coroutine 并进 base；位运算用 bit.* 库；
+ *   - 没有 lua_isinteger（5.3 才有整数子类型），一律用 lua_isnumber；
+ *   - LUA_OK 不存在，成功就是 0。
+ *
  * 在创建窗口之前调用一次 SkyLuaInit(wallpaper_fb, w, h)：
  *   1) SkyStyleReset() 恢复编译期默认**窗口**视觉；
- *   2) 创建 Lua 5.4 状态，注册 base/string/table/math/utf8/coroutine/debug；
+ *   2) 创建 LuaJIT 状态，注册 base/string/table/math/bit/debug；
  *   3) 把 wallpaper 位图以 `sky.wallpaper_*` 原语暴露给脚本（tight pitch ARGB）：
  *        sky.wallpaper_info()              -> addr(lightuserdata), w, h
  *        sky.wallpaper_size()              -> w, h
@@ -29,9 +37,16 @@
 #endif
 extern "C" {
 #include <lua.h>
+#include <luajit.h>   /* lua.h 不含它；LUAJIT_VERSION / LUAJIT_VERSION_NUM 在这里 */
 #include <lauxlib.h>
 #include <lualib.h>
 }
+
+/* LuaJIT 没有 LUA_OK（5.2+ 才引入）；本系统里 lua_pcall/luaL_load* 的成功
+ * 状态码恒为 0，补一个名字让下面的比较保持可读。 */
+#ifndef LUA_OK
+#  define LUA_OK 0
+#endif
 
 #include <stdint.h>
 #include <stddef.h>
@@ -250,7 +265,10 @@ static lua_Integer opt_int(lua_State *L, int idx, const char *key,
                            lua_Integer def)
 {
     lua_getfield(L, idx, key);
-    lua_Integer v = lua_isinteger(L, -1) ? lua_tointeger(L, -1) : def;
+    /* LuaJIT 只有 number 一种数值类型（lua_Integer 只是 C 侧取整后的类型），
+       所以没有 5.3 的 lua_isinteger；lua_isnumber 同时接受数字字符串，
+       对主题配置来说放宽一点无害。 */
+    lua_Integer v = lua_isnumber(L, -1) ? lua_tointeger(L, -1) : def;
     lua_pop(L, 1);
     return v;
 }
@@ -325,7 +343,8 @@ static int sky_get_style(lua_State *L)
 
 /* 预置给脚本的**壁纸 FrameBuffer 变量**（`wallpaper` / `sky.wallpaper`）：
  *   wallpaper.addr        lightuserdata，ARGB 像素首地址
- *   wallpaper.addr_u64    同地址的整数形式（方便打印/调试）
+ *   wallpaper.addr_u64    同地址的整数形式（仅供打印/调试：LuaJIT 的数值是
+ *                         double，超过 2^53 的地址会丢精度，绘制一律用 addr）
  *   wallpaper.width       / height        单位：像素
  *   wallpaper.pitch_pixels / pitch_bytes  单位：像素 / 字节（tight pitch）
  *   wallpaper.bpp=4       wallpaper.format="ARGB8888"
@@ -398,15 +417,15 @@ static const char kEmbeddedScript[] =
     "sky.log('wallpaper fb: ' .. w .. 'x' .. h .. ' ' .. fb.format ..\n"
     "         ' pitch=' .. fb.pitch_bytes .. ' bpp=' .. fb.bpp)\n"
     "local top, bottom = 0x0E1B33, 0x5C2A6E\n"
-    "local tr, tg, tb = (top >> 16) & 0xFF, (top >> 8) & 0xFF, top & 0xFF\n"
-    "local br, bg, bb = (bottom >> 16) & 0xFF, (bottom >> 8) & 0xFF, bottom & 0xFF\n"
+    "local tr, tg, tb = bit.band(bit.rshift(top,16),0xFF), bit.band(bit.rshift(top,8),0xFF), bit.band(top,0xFF)\n"
+    "local br, bg, bb = bit.band(bit.rshift(bottom,16),0xFF), bit.band(bit.rshift(bottom,8),0xFF), bit.band(bottom,0xFF)\n"
     "local den = (h > 1) and (h - 1) or 1\n"
     "for y = 0, h - 1 do\n"
     "  local t = y / den\n"
     "  local r = math.floor(tr + (br - tr) * t + 0.5)\n"
     "  local g = math.floor(tg + (bg - tg) * t + 0.5)\n"
     "  local b = math.floor(tb + (bb - tb) * t + 0.5)\n"
-    "  fb.hline(0, y, w, (r << 16) | (g << 8) | b)\n"
+    "  fb.hline(0, y, w, bit.bor(bit.lshift(r,16), bit.lshift(g,8), b))\n"
     "end\n"
     "sky.set_window_style{ corner_radius=14,\n"
     "                      title_color=0x2E3550,\n"
@@ -417,25 +436,15 @@ static const char kEmbeddedScript[] =
     "                      close_color=0xFFD0D8,\n"
     "                      shadow_alpha=40 }\n";
 
-/* 只注册纯计算库；不开放 io/os/package（无文件/进程/动态库能力）。 */
+/* 只注册纯计算库；不开放 io/os/package（无文件/进程/动态库能力）。
+ * luajit.so 里的 luaL_openlibs 是 Skyline 专用版（lib/luajit/sky/lib_init_sky.c），
+ * 只开 base（coroutine 已并进 base）/table/string/math/bit/debug —— 上游那份
+ * 会无条件拉进 io/os/package/jit，而 luajit.so 根本没编这四个库。
+ * bit 库是必须的：LuaJIT 是 Lua 5.1 语法，没有 >> << & | 这些位运算符，
+ * 主题脚本里的颜色拆解全靠 bit.rshift/band/lshift/bor。 */
 static void open_sandbox_libs(lua_State *L)
 {
-    static const struct {
-        const char *name;
-        lua_CFunction fn;
-    } libs[] = {
-        {LUA_GNAME,         luaopen_base},
-        {LUA_STRLIBNAME,    luaopen_string},
-        {LUA_TABLIBNAME,    luaopen_table},
-        {LUA_MATHLIBNAME,   luaopen_math},
-        {LUA_UTF8LIBNAME,   luaopen_utf8},
-        {LUA_COLIBNAME,     luaopen_coroutine},
-        {LUA_DBLIBNAME,     luaopen_debug},
-    };
-    for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
-        luaL_requiref(L, libs[i].name, libs[i].fn, 1);
-        lua_pop(L, 1);
-    }
+    luaL_openlibs(L);
 }
 
 /* ------------------------------------------------------------------ */
@@ -487,7 +496,12 @@ static void lua_install_api(lua_State *L)
 {
     open_sandbox_libs(L);
 
-    luaL_newlib(L, kSkyFuncs);
+    /* LuaJIT 是 Lua 5.1，没有 luaL_newlib（5.2+）：手工建表逐项注册。 */
+    lua_newtable(L);
+    for (const luaL_Reg *r = kSkyFuncs; r->name; r++) {
+        lua_pushcfunction(L, r->func);
+        lua_setfield(L, -2, r->name);
+    }
     lua_pushstring(L, "1.0");
     lua_setfield(L, -2, "version");
     lua_setglobal(L, "sky");
@@ -566,8 +580,8 @@ extern "C" void SkyLuaInit(uint32_t *wallpaper_fb, uint32_t width,
     g_wp_w = width;
     g_wp_h = height;
 
-    LuaLog("[desktop] lua: init (Lua %s) wallpaper_fb=%p %ux%u\n",
-           LUA_VERSION_MAJOR "." LUA_VERSION_MINOR, (void *)g_wp,
+    LuaLog("[desktop] lua: init (%s) wallpaper_fb=%p %ux%u\n",
+           LUAJIT_VERSION, (void *)g_wp,
            (unsigned)g_wp_w, (unsigned)g_wp_h);
 
     int rc = lua_run_config(nullptr, true);

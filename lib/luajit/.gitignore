@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+# SPDX-License-Identifier: MIT
+#
+# 构建中间产物与生成头。src/luajit.h 由 host/genversion.lua 从
+# luajit_rolling.h + .relver 生成（上游 src/Makefile 同款），不进仓库。
+obj/
+src/luajit.h

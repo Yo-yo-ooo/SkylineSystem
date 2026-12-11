@@ -14,9 +14,11 @@
  *     实现简单, 而且失败一定发生在"进程还没开始跑"的时候, 好定位。
  *
  * 支持的重定位 (足够覆盖 ld 为我们的用户态产生的全部种类):
- *   .so  自身: R_X86_64_RELATIVE / GLOB_DAT / JUMP_SLOT / TPOFF64
+ *   .so  自身: R_X86_64_RELATIVE / 64 / GLOB_DAT / JUMP_SLOT / TPOFF64
  *   主程序   : 同上 (JUMP_SLOT / GLOB_DAT 指向 .so 的导出符号)
  * 其它类型一律**拒绝加载并打印**, 绝不放一个未重定位的槽进用户态。
+ * R_X86_64_64 (S+A) 是后面补的: luajit.so 的 lj_lib_load[] 六个 luaopen_*
+ * 函数指针表就是它, 缺了整份 .so 加载期直接失败。
  *
  * TLS: libsky.so 带 STATIC_TLS (非零初值的 __thread 已改成零初值, 见
  *   lib/stdc/algo/rand.c), 所以 .so 的 TLS 必须与主程序的 TLS 一起放进
@@ -70,6 +72,7 @@ using Elf64::Elf64_Rela;
 #define DT_FLAGS_1         0x6ffffffbULL
 #define DF_STATIC_TLS      0x10
 
+#define R_X86_64_64        1
 #define R_X86_64_GLOB_DAT  6
 #define R_X86_64_JUMP_SLOT 7
 #define R_X86_64_COPY      5
@@ -83,6 +86,11 @@ using Elf64::Elf64_Rela;
  * 远离二者, 也远离 PIE 的随机区间 [0x10000000, 0x40000000)。 */
 #define DL_SO_BASE         0x0000700000000000ULL
 #define DL_MAX_DEPS        4
+/* 每个依赖库独占一段虚拟地址: 第 k 个 .so 落在 DL_SO_BASE + k * DL_SO_STRIDE。
+ * 16MB 的间隔远大于实测的 libsky.so(0x40000) / luajit.so(0x34000), 又不会
+ * 碰到用户栈。基址不同是必须的 —— 两个 .so 都映射到 DL_SO_BASE 的话, 后一个
+ * 会直接盖住前一个的 PT_LOAD。 */
+#define DL_SO_STRIDE       0x0000000001000000ULL
 
 /* 导出符号条目。
  * 名字**必须复制进来**, 不能只存指向 .so 里字符串表的指针 —— 那个字符串表
@@ -112,6 +120,7 @@ struct dl_obj {
     uint64_t rela, relasz, relaent, relacount, jmprel, pltrelsz;
     uint64_t tls_memsz, tls_filesz, tls_align;   /* 来自 PT_TLS */
     uint64_t tls_src_off;                        /* PT_TLS 在文件里的偏移 */
+    uint64_t tls_base;                           /* 本模块 TLS 在合并块里的起始偏移 */
     uint64_t mapped_size;                        /* PT_LOAD 覆盖的实际字节数 */
     /* 导出表: **动态分配 + 按需增长**。
        原来的固定 `dl_sym exports[512]` 有两个毛病:
@@ -156,22 +165,22 @@ static uint32_t dl_elf_hash(const char *s) {
 }
 
 /* 模块级共享状态 (文件作用域, elf_dyn_prepare 由 static 保护串行调用)。
-   tls_so_base = .so 的 TLS 在合并块里的起始偏移。为什么需要它:
+   各模块 TLS 在合并块里的起始偏移现在存在**每个对象自己的**
+   dl_obj::tls_base 里 (主程序恒为 0, .so 依次顺延) —— 多个 DT_NEEDED 之后
+   一个全局 so_base 不够用了。布局固定为 [ 主程序 TLS | so[1] | so[2] | ... ]:
    - .so 用的是 initial-exec/GOTTPOFF, 它的 GOT 槽里放的是 TPOFF
      (相对**线程指针**的偏移, Variant II 下为负), 加载器可以自由修正;
    - **主程序**用的是 local-exec (编译器把偏移直接编进指令), 所以主程序的
      TLS 必须落在偏移 0 —— 否则它的 `%fs:off` 会读到 .so 的数据。
      实测: 桌面 (PIE, local-exec) 的 qsbr_slot 读到的是 .so 的 tls_data,
-     于是 malloc 走了错误支路并崩溃。
-   因此布局固定为 [ 主程序 TLS | .so TLS ]。 */
-static uint64_t g_tls_so_base = 0;
+     于是 malloc 走了错误支路并崩溃。 */
 
 /* g_tls_fs_off = 线程指针相对 tls_mem 的偏移, 即 ALIGN_UP(合并后总大小, align)。
  * TPOFF64 的正确算法是:
  *     TPOFF = (变量在块内的偏移) - (线程指针在块内的偏移)
- *           = (g_tls_so_base + addend) - g_tls_fs_off
- * 实测踩过的错误写法是 `addend - g_tls_so_base`: 它给出 -128, 而正确值是
- * -960 (so_base=128, 总大小=1088)。差 832 字节, 于是 `%fs + (-128)` 落进了
+ *           = (module_tls_base + addend) - g_tls_fs_off
+ * 实测踩过的错误写法是 `addend - module_tls_base`: 它给出 -128, 而正确值是
+ * -960 (module_base=128, 总大小=1088)。差 832 字节, 于是 `%fs + (-128)` 落进了
  * `tls_large_cache` 数组中间 —— 分配器的 `qsbr_slot` 与"某个缓存堆指针"共用
  * 同一块内存, 读出来的 slot 就是那个指针的低 32 位, malloc 于是走了错误支路
  * 并在 `lock xadd` 上崩。这个 bug 伪装成"TLS 被写坏", 查了好几轮。 */
@@ -483,6 +492,23 @@ static int dl_relocate(dl_obj *o, dl_obj *objs, int nobj, bool collect_only) {
             case R_X86_64_RELATIVE:
                 val = o->bias + (uint64_t)r->r_addend;
                 break;
+            case R_X86_64_64: {
+                /* S + A: 数据里直接存"符号地址 + addend"。函数指针表就是这种
+                 * —— luajit.so 的 lj_lib_load[] (luaopen_base/table/string/
+                 * math/debug/bit) 六个入口全是 R_X86_64_64, 没有这一条整个
+                 * luajit.so 加载期直接 -ENOTSUP。
+                 * 与 GLOB_DAT/JUMP_SLOT 的区别只有 addend: 那两个写进 GOT/PLT
+                 * 槽, addend 恒为 0; 这个必须把 addend 加回去。 */
+                const char *nm = (si && syms[si].st_name) ? strs + syms[si].st_name : "";
+                uint64_t s = dl_lookup(objs, nobj, nm);
+                if (s == 0) {
+                    if (collect_only) continue;      /* 稍后再试 */
+                    kerrorln("[dynlink] %s: unresolved symbol '%s'", o->name, nm);
+                    return -ENOENT;
+                }
+                val = s + (uint64_t)r->r_addend;
+                break;
+            }
             case R_X86_64_GLOB_DAT:
             case R_X86_64_JUMP_SLOT: {
                 const char *nm = (si && syms[si].st_name) ? strs + syms[si].st_name : "";
@@ -504,18 +530,18 @@ static int dl_relocate(dl_obj *o, dl_obj *objs, int nobj, bool collect_only) {
                  *     TPOFF = (module_tls_base + addend) - fs_off
                  *
                  * 其中 (Variant II, 线程指针在块尾):
-                 *     module_tls_base = .so ? g_tls_so_base : 0
+                 *     module_tls_base = .so ? o->tls_base : 0
                  *     fs_off          = ALIGN_UP(合并后总大小, align)
                  *
                  * 两个都必须对:
-                 *  - 漏掉 fs_off 那一项 (写成 addend - so_base) => 偏 832 字节,
+                 *  - 漏掉 fs_off 那一项 (写成 addend - module_base) => 偏 832 字节,
                  *    `%fs+TPOFF` 落进 tls_large_cache[] 中间, 分配器的
                  *    qsbr_slot 与缓存指针共用内存, malloc 当场崩;
                  *  - 对主程序也加 module_tls_base => 主程序的 __thread 变量
-                 *    整体高 g_tls_so_base 字节, 会读到 .so 的数据。
+                 *    整体高 module_tls_base 字节, 会读到 .so 的数据。
                  * 两者都是"每一层单独看都对"的那种 bug, 所以这里按模块区分,
                  * 不图省事。 */
-                uint64_t module_tls_base = o->is_so ? g_tls_so_base : 0;
+                uint64_t module_tls_base = o->is_so ? o->tls_base : 0;
                 val = (module_tls_base + (uint64_t)r->r_addend) - g_tls_fs_off;
                 break;
             }
@@ -563,8 +589,11 @@ static int dl_relocate(dl_obj *o, dl_obj *objs, int nobj, bool collect_only) {
     return 0;
 }
 
-/* 把 .so 的 PT_LOAD 段映射进 pagemap, 返回 0 成功 */
-static int dl_map_segments(dl_obj *o, uint8_t *img, uint64_t len, pagemap_t *pm) {
+/* 把 .so 的 PT_LOAD 段映射进 pagemap, 返回 0 成功。
+ * base 由调用方给 (DL_SO_BASE + slot * DL_SO_STRIDE) —— 多个依赖库必须落在
+ * 互不重叠的区间, 否则后映射的会把先映射的 PT_LOAD 直接盖掉。 */
+static int dl_map_segments(dl_obj *o, uint8_t *img, uint64_t len, pagemap_t *pm,
+                           uint64_t base) {
     Elf64_Ehdr *eh = (Elf64_Ehdr*)img;
     if (len < sizeof(Elf64_Ehdr) || eh->e_ident.c[0] != 0x7f) return -EINVAL;
     if (eh->e_type != 3 /* ET_DYN */) {
@@ -586,7 +615,7 @@ static int dl_map_segments(dl_obj *o, uint8_t *img, uint64_t len, pagemap_t *pm)
     min_vaddr = dl_align_down(min_vaddr, 0x1000);
     max_vaddr = dl_align_up(max_vaddr, 0x1000);
 
-    o->base = DL_SO_BASE;
+    o->base = base;
     o->bias = o->base - min_vaddr;
 
     pagemap_t *restore_pm = VMM::SwitchPageMap(pm);
@@ -643,22 +672,30 @@ static int dl_map_segments(dl_obj *o, uint8_t *img, uint64_t len, pagemap_t *pm)
     return 0;
 }
 
+/* 一个已读入内核缓冲的依赖库镜像 (DT_NEEDED 的一项)。 */
+struct dl_so_img {
+    uint8_t *img;
+    uint64_t len;
+    char     name[64];
+};
+
 /* ==================================================================
- * 统一入口 (1): 读取主程序 DT_NEEDED 指向的共享库
+ * 统一入口 (1): 读取主程序 DT_NEEDED 指向的**全部**共享库
  * ------------------------------------------------------------------
- * 主程序通过 DT_NEEDED 声明它需要哪个 .so。内核按名字从 /mp/ 读出来。
- * 不做搜索路径 —— 镜像里 .so 就在根目录 (disk.img:/libsky.so), 名字与
- * DT_NEEDED 里的 SONAME 一致, 直接拼 /mp/<name> 即可; 找不到就是硬错误
- * (宁可启动失败, 也不要放一个未重定位的程序进用户态)。
+ * 主程序通过 DT_NEEDED 声明它需要哪些 .so —— 可以有多条, 顺序就是链接顺序
+ * (ld 按 -l 出现的先后写 DT_NEEDED, 动态链接的"第一个定义胜出"也按这个
+ * 顺序解析, 所以这里必须保序)。
+ * 内核按名字从 /mp/ 读出来。不做搜索路径 —— 镜像里 .so 就在根目录
+ * (disk.img:/libsky.so, /luajit.so), 名字与 DT_NEEDED 里的 SONAME 一致,
+ * 直接拼 /mp/<name> 即可; 找不到就是硬错误 (宁可启动失败, 也不要放一个
+ * 未重定位的程序进用户态)。
  *
- * 返回: >0 成功 (已读入 *buf, *out_len 为长度), 0 = 主程序没有 DT_NEEDED,
- *       <0 失败。*buf 由调用方 kfree。
+ * 返回: >0 成功 (已读入 out[0..*count-1]), 0 = 主程序没有 DT_NEEDED,
+ *       <0 失败。out[].img 由调用方 kfree。
  * ================================================================== */
-static int dyn_read_needed(uint8_t *main_img, uint64_t main_len,
-                           uint8_t **buf, uint64_t *out_len,
-                           char *name_out, uint64_t name_cap) {
-    *buf = nullptr; *out_len = 0;
-    if (name_out && name_cap) name_out[0] = 0;
+static int dyn_read_needed_all(uint8_t *main_img, uint64_t main_len,
+                               dl_so_img *out, int max, int *count) {
+    *count = 0;
     if (main_len < sizeof(Elf64_Ehdr)) return 0;
     Elf64_Ehdr *eh = (Elf64_Ehdr*)main_img;
     if (eh->e_ident.c[0] != 0x7f || eh->e_phoff == 0) return 0;
@@ -671,15 +708,33 @@ static int dyn_read_needed(uint8_t *main_img, uint64_t main_len,
             dyn = (Elf64_Dyn*)(main_img + ph[i].p_offset);
     if (!dyn) return 0;                         /* 静态链接的程序: 正常情况 */
 
-    uint64_t needed_off = 0, strtab = 0, strsz = 0;
+    /* 第一遍只数个数: 超过 DL_MAX_DEPS 要**硬失败**, 不能像旧实现那样
+       "只取第一个" 然后静默丢掉其余的 —— 那样程序能启动, 但缺的那个库
+       的符号全解析不到, 故障点离根因十万八千里。 */
+    int ntotal = 0;
     for (Elf64_Dyn *d = dyn; ; d++) {
         if ((uint8_t*)d + sizeof(Elf64_Dyn) > main_img + main_len) return 0;
         if (d->d_tag == DT_NULL) break;
-        if (d->d_tag == DT_NEEDED && needed_off == 0) needed_off = d->d_un;
-        else if (d->d_tag == DT_STRTAB && strtab == 0) strtab = d->d_un;
-        else if (d->d_tag == DT_STRSZ) strsz = d->d_un;
+        if (d->d_tag == DT_NEEDED) ntotal++;
     }
-    if (!needed_off || !strtab || !strsz) return 0;
+    if (ntotal == 0) return 0;
+    if (ntotal > max) {
+        kerrorln("[dynlink] main: %d DT_NEEDED entries > DL_MAX_DEPS(%d)",
+                 ntotal, max);
+        return -E2BIG;
+    }
+
+    uint64_t needed_off[DL_MAX_DEPS];
+    int nneeded = 0;
+    uint64_t strtab = 0, strsz = 0;
+    for (Elf64_Dyn *d = dyn; ; d++) {
+        if ((uint8_t*)d + sizeof(Elf64_Dyn) > main_img + main_len) return 0;
+        if (d->d_tag == DT_NULL) break;
+        if (d->d_tag == DT_NEEDED)          needed_off[nneeded++] = d->d_un;
+        else if (d->d_tag == DT_STRTAB && strtab == 0) strtab = d->d_un;
+        else if (d->d_tag == DT_STRSZ)      strsz = d->d_un;
+    }
+    if (!strtab || !strsz) return 0;
 
     /* DT_STRTAB 是**链接期虚拟地址** (PIE 主程序里形如 0x40xxxx), 不是文件
        偏移 —— 必须先用 PT_LOAD 反查文件偏移, 否则会把随机的镜像字节当字符串
@@ -689,46 +744,67 @@ static int dyn_read_needed(uint8_t *main_img, uint64_t main_len,
     if (str_off >= main_len) return 0;
     uint64_t str_end = main_len - str_off;
     if (strsz && strsz < str_end) str_end = strsz;
-    if (needed_off >= str_end) return 0;
-    const char *nm = (const char*)(main_img + str_off + needed_off);
 
-    uint64_t n = 0;
-    while (n + 1 < name_cap && nm[n] &&
-           (uint64_t)(nm + n - (const char*)main_img) < main_len) {
-        name_out[n] = nm[n]; n++;
-    }
-    name_out[n] = 0;
-    if (n == 0) return 0;
+    int n = 0;
+    for (int i = 0; i < nneeded; i++) {
+        if (needed_off[i] >= str_end) continue;
+        const char *nm = (const char*)(main_img + str_off + needed_off[i]);
 
-    /* ---- 拼 /mp/<name> 并读文件 ---- */
-    char path[128];
-    const char *pre = "/mp/";
-    uint64_t k = 0;
-    while (pre[k] && k < sizeof(path) - 1) { path[k] = pre[k]; k++; }
-    for (uint64_t i = 0; i < n && k < sizeof(path) - 1; i++) path[k++] = name_out[i];
-    path[k] = 0;
+        /* 复制名字; 同一个库被重复声明时只读一次 (ld 正常不会这样, 但
+           手写 DT_NEEDED 的工具会)。 */
+        char name[64];
+        uint64_t k = 0;
+        while (k + 1 < sizeof(name) && nm[k] &&
+               (uint64_t)(nm + k - (const char*)main_img) < main_len) {
+            name[k] = nm[k]; k++;
+        }
+        name[k] = 0;
+        if (k == 0) continue;
 
-    /* ---- 读整个共享库 ----------------------------------------------------
-     * 这里原来也是"read 之后不问结果": 短读时使用未初始化/kfree 过的堆内存,
-     * 结果就是 [dynlink] libsky.so: bad ELF header。改为公共的可靠读取 +
-     * 结构校验 (见 elf/elf_image.h)。 */
-    uint8_t *b = nullptr;
-    uint64_t sz = 0;
-    int32_t rrc = kelf_read_file(path, &b, &sz);
-    if (rrc < 0) {
-        kerrorln("[dynlink] cannot read '%s' (DT_NEEDED '%s') rc=%d",
-                 path, name_out, (int)rrc);
-        return rrc;
+        bool dup = false;
+        for (int j = 0; j < n; j++)
+            if (__strcmp(out[j].name, name) == 0) { dup = true; break; }
+        if (dup) continue;
+
+        /* ---- 拼 /mp/<name> 并读文件 ---- */
+        char path[128];
+        const char *pre = "/mp/";
+        uint64_t p = 0;
+        while (pre[p] && p < sizeof(path) - 1) { path[p] = pre[p]; p++; }
+        for (uint64_t q = 0; q < k && p < sizeof(path) - 1; q++) path[p++] = name[q];
+        path[p] = 0;
+
+        /* ---- 读整个共享库 ----------------------------------------------------
+           这里原来也是"read 之后不问结果": 短读时使用未初始化/kfree 过的堆内存,
+           结果就是 [dynlink] libsky.so: bad ELF header。改为公共的可靠读取 +
+           结构校验 (见 elf/elf_image.h)。 */
+        uint8_t *b = nullptr;
+        uint64_t sz = 0;
+        int32_t rrc = kelf_read_file(path, &b, &sz);
+        if (rrc < 0) {
+            kerrorln("[dynlink] cannot read '%s' (DT_NEEDED '%s') rc=%d",
+                     path, name, (int)rrc);
+            for (int j = 0; j < n; j++) kfree(out[j].img);
+            *count = 0;
+            return rrc;
+        }
+        if (kelf_validate_image(path, b, sz) != 0) {
+            kerrorln("[dynlink] '%s' is not a valid shared object", path);
+            kfree(b);
+            for (int j = 0; j < n; j++) kfree(out[j].img);
+            *count = 0;
+            return -EINVAL;
+        }
+
+        out[n].img = b;
+        out[n].len = sz;
+        __strcpy(out[n].name, name);
+        n++;
+        kinfoln("[dynlink] DT_NEEDED[%d] '%s' -> %s (%llu bytes)",
+                n - 1, name, path, (unsigned long long)sz);
     }
-    if (kelf_validate_image(path, b, sz) != 0) {
-        kerrorln("[dynlink] '%s' is not a valid shared object", path);
-        kfree(b);
-        return -EINVAL;
-    }
-    *buf = b; *out_len = sz;
-    kinfoln("[dynlink] DT_NEEDED '%s' -> %s (%llu bytes)",
-            name_out, path, (unsigned long long)sz);
-    return 1;
+    *count = n;
+    return n > 0 ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -741,13 +817,13 @@ static int dyn_read_needed(uint8_t *main_img, uint64_t main_len,
  *   tls_*             : 传入主程序 TLS 描述; 若 .so 也带 TLS, 就地改写为
  *                       "合并后"的描述, 并把 *tls_main_off 设为"主程序 TLS
  *                       数据在合并块中的偏移"(调用方据此摆放数据)
- *   so_img/so_len     : /mp/libsky.so 的原始字节 (可为 NULL -> 不做动态链接)
+ *   sos/nso           : DT_NEEDED 声明的全部共享库镜像 (顺序即链接顺序)
  *
  * 返回 0 = 成功 (含"本来就没有动态段"的情况)。 */
 int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
                     uint64_t *tls_offset, uint64_t *tls_memsz,
                     uint64_t *tls_filesz, uint64_t *tls_align,
-                    uint8_t *so_img, uint64_t so_len, const char *so_name,
+                    dl_so_img *sos, int nso,
                     uint64_t *tls_main_off,
                     uint8_t *so_tls_out, uint64_t so_tls_out_cap,
                     uint64_t main_bias) {
@@ -786,16 +862,19 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
             (unsigned long long)main_bias, mo->nexports,
             (unsigned long long)mo->nsym);
 
-    /* ---- 共享库 ---- */
-    bool have_so = false;
-    if (so_img && so_len) {
+    /* ---- 共享库 (索引 1..nso) ---- */
+    for (int i = 0; i < nso; i++) {
+        uint8_t *so_img = sos[i].img;
+        uint64_t so_len = sos[i].len;
         dl_obj *so = &objs[nobj];
         _memset(so, 0, sizeof(*so));
         so->tls_align = 8;
-        so->is_so = true;              /* 用于 TPOFF64 的 so_base 修正 */
-        uint64_t n = 0;
-        for (const char *p = so_name; *p && n < 63; p++) so->name[n++] = *p;
-        so->name[n] = 0;
+        so->is_so = true;              /* 用于 TPOFF64 的模块基址修正 */
+        {
+            uint64_t k = 0;
+            for (const char *p = sos[i].name; *p && k < 63; p++) so->name[k++] = *p;
+            so->name[k] = 0;
+        }
 
         Elf64_Ehdr *seh = (Elf64_Ehdr*)so_img;
         /* 双重校验: 除了这里原有的"程序头表不越界", 再走一遍公共 ELF 校验
@@ -809,27 +888,22 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
             return -EINVAL;
         }
         Elf64_Phdr *sph = (Elf64_Phdr*)(so_img + seh->e_phoff);
-        auto so_read_tls = [&]() {
-            so->tls_memsz = 0; so->tls_filesz = 0; so->tls_align = 8;
-            so->tls_src_off = 0;
-            for (int i = 0; i < seh->e_phnum; i++)
-                if (sph[i].p_type == 7 /* PT_TLS */) {
-                    so->tls_memsz   = sph[i].p_memsz;
-                    so->tls_filesz  = sph[i].p_filesz;
-                    so->tls_align   = sph[i].p_align ? sph[i].p_align : 8;
-                    so->tls_src_off = sph[i].p_offset;
-                }
-        };
-        so_read_tls();
+        for (int k = 0; k < seh->e_phnum; k++)
+            if (sph[k].p_type == 7 /* PT_TLS */) {
+                so->tls_memsz   = sph[k].p_memsz;
+                so->tls_filesz  = sph[k].p_filesz;
+                so->tls_align   = sph[k].p_align ? sph[k].p_align : 8;
+                so->tls_src_off = sph[k].p_offset;
+            }
 
-        if (dl_map_segments(so, so_img, so_len, pm) != 0) {
+        /* 每个依赖库落在自己的 16MB 槽里 —— 基址相同的话后一个会直接盖掉
+           前一个的 PT_LOAD。 */
+        uint64_t base = DL_SO_BASE + (uint64_t)i * DL_SO_STRIDE;
+        if (dl_map_segments(so, so_img, so_len, pm, base) != 0) {
             kerrorln("[dynlink] failed to map %s", so->name);
             dl_cleanup();
             return -EINVAL;
         }
-        so_read_tls();                       /* 重取 PT_TLS (映射逻辑不碰它, 保险) */
-        so->mapped_size = so->mapped_size;   /* 保留 dl_map_segments 记下的值 */
-        have_so = true;
         nobj++;
     }
 
@@ -858,13 +932,13 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
             (unsigned long long)main_bias, mo->nexports,
             (unsigned long long)mo->nsym);
 
-    if (have_so) {
-        dl_reset_image_refs(&objs[1]);
-        /* 注意: 不要在这里重取 PT_TLS —— so_read_tls 读的是内核里的 so_img,
+    for (int k = 1; k < nobj; k++) {
+        dl_reset_image_refs(&objs[k]);
+        /* 注意: 不要在这里重取 PT_TLS —— 映射前读的是内核里的 so_img,
            与页表无关, 已经取好了; 清空只针对"镜像内部指针"。 */
-        dl_parse_dynamic(&objs[1]);
+        dl_parse_dynamic(&objs[k]);
         kinfoln("[dynlink] %s: exports=%u syms=%llu",
-                objs[1].name, objs[1].nexports, (unsigned long long)objs[1].nsym);
+                objs[k].name, objs[k].nexports, (unsigned long long)objs[k].nsym);
     }
 
     /* ==================================================================
@@ -873,88 +947,75 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
      * 原因: TPOFF64 的修正量要参与重定位计算, 而它由"各模块 TLS 多大、
      * 谁在块首"决定 —— 这些信息在解析完 PT_TLS 后就有, 不需要等重定位。
      * 见 dl_relocate 的 R_X86_64_TPOFF64 分支。
+     *
+     * 布局固定为 [ 主程序 TLS | so[1] TLS | so[2] TLS | ... ], 主程序占块首:
+     * 主程序是 local-exec, 它的 %fs 偏移在链接期就烤死了, 块首必须是它;
+     * .so 是 initial-exec, 偏移由加载器写进 GOT, 顺延即可。每个模块的起点
+     * 记在 dl_obj::tls_base, dl_relocate 用它算 TPOFF。
+     *
+     * **不要**在这里加 TCB 的 8 字节: 消费方 (exec.cpp / task.cpp) 自己会算
+     *     tcb_base = tls_mem + ALIGN_UP(tls_memsz, tls_align)
+     *     total    = ALIGN_UP(tls_memsz, tls_align) + 8   <- +8 在那边
+     * 这里多加 8 会让 fs_off 整体偏 8 字节, libsky 分配器的 qsbr_slot 落到
+     * 结构体外, 触发它的 TLS 守卫直接 exit(77) —— 实测三个客户端同时这样死掉。
      * ================================================================== */
-
-    /* 默认布局: 只有主程序 TLS (没有 .so, 或 .so 不带 TLS)。
-       主程序占块首, 线程指针在 ALIGN_UP(main_mem, align)。
-       必须**无条件**先算出来 —— 曾经只在".so 有 TLS"的分支里算
-       g_tls_fs_off, 于是"主程序有 TLS、.so 没有"时它会保持 0,
-       主程序的 TPOFF64 就会整体偏移 ALIGN_UP(main_mem,align) 字节。 */
-    {
-        uint64_t a = (tls_align && *tls_align > 1) ? *tls_align : 8;
-        g_tls_so_base = 0;
-        g_tls_fs_off  = dl_align_up(tls_memsz ? *tls_memsz : 0, a);
+    uint64_t main_mem = (tls_memsz ? *tls_memsz : 0);
+    uint64_t total    = main_mem;
+    uint64_t maxalign = (tls_align && *tls_align > 1) ? *tls_align : 8;
+    for (int k = 1; k < nobj; k++) {
+        if (objs[k].tls_memsz == 0) { objs[k].tls_base = 0; continue; }
+        uint64_t a = objs[k].tls_align > 1 ? objs[k].tls_align : 8;
+        objs[k].tls_base = dl_align_up(total, a);
+        total = objs[k].tls_base + objs[k].tls_memsz;
+        if (a > maxalign) maxalign = a;
+        kinfoln("[dynlink] TLS: %s @%llu (%llu bytes, align %llu)",
+                objs[k].name, (unsigned long long)objs[k].tls_base,
+                (unsigned long long)objs[k].tls_memsz, (unsigned long long)a);
+    }
+    /* 线程指针相对块首的偏移。消费方建块时用的是
+       `tcb_base = tls_mem + ALIGN_UP(tls_memsz, tls_align)`, 所以这里必须用
+       同一个式子, 否则 TPOFF 会整体偏掉 (实测差 832 字节)。 */
+    g_tls_fs_off = dl_align_up(total, maxalign);
+    if (tls_align) *tls_align = maxalign;
+    if (tls_memsz) *tls_memsz = total;
+    if (tls_main_off) *tls_main_off = 0;
+    if (main_mem == 0) {
+        /* 主程序没有 PT_TLS: 消费方仍会按 tls_offset/tls_filesz 拷"主程序的
+           .tdata", 必须清零 —— 否则会从 ELF 文件偏移 0 开始拷, 把 "\x7fELF"
+           覆盖到合并块开头, 正好冲掉 so[1] 的 .tdata 镜像。实测现象: 客户端
+           qsbr_slot 读到 0x464c457f, 分配器护栏 exit(77), 三个窗口客户端
+           全部瞬间死亡。 */
+        if (tls_offset) *tls_offset = 0;
+        if (tls_filesz) *tls_filesz = 0;
     }
 
-    if (have_so && objs[1].tls_memsz > 0) {
-        uint64_t so_align = objs[1].tls_align > 1 ? objs[1].tls_align : 8;
-        uint64_t main_mem = (tls_memsz ? *tls_memsz : 0);
-        uint64_t so_mem = objs[1].tls_memsz;
-        uint64_t so_file = objs[1].tls_filesz;
-        if (tls_align) *tls_align = so_align;
-        if (main_mem == 0) {
-            /* 主程序没有 TLS: .so 独占整块, 偏移就是它自己的 0。
-               **不要**在这里加 TCB 的 8 字节: .so 是用 -ftls-model=initial-exec
-               链接的, %fs 偏移在链接期就烤死了, 它假定"线程指针 = .so TLS 末尾
-               对齐处" = ALIGN_UP(so_mem)。而消费方 (exec.cpp / task.cpp) 自己会算
-                   tcb_base = tls_mem + ALIGN_UP(tls_memsz, tls_align)
-                   total    = ALIGN_UP(tls_memsz, tls_align) + 8   ← +8 在那边
-               这里多加 8 会让 fs_off 从 952 变成 960, 整个 %fs 偏 8 字节,
-               libsky 分配器的 qsbr_slot 落到结构体外, 触发它的 TLS 守卫
-               直接 exit(77) —— 实测三个客户端同时这样死掉。 */
-            g_tls_so_base = 0;
-            if (tls_memsz) *tls_memsz = so_mem;
-            if (tls_offset) *tls_offset = 0;
-            /* **不要**把 tls_filesz 设成 so_file!
-               tls_filesz 的语义是"**主程序** PT_TLS 的 .tdata 字节数",
-               消费方 (exec.cpp) 用它做:
-                   __memcpy(tls_mem + tls_main_data_off, buffer + tls_offset, tls_filesz);
-               主程序没有 PT_TLS 时它本来是 0, 拷 0 字节, 什么都不做。
-               一旦在这里写成 so_file(=948), 上面那句就会从 ELF 文件偏移 0
-               开始拷 948 字节 —— 也就是把 **ELF 头("\x7fELF")** 覆盖到 TLS 块
-               开头, 正好把 .so 的 .tdata 镜像 (line 619 刚拷好的) 冲掉。
-               实测现象: 客户端 qsbr_slot 读到 0x464c457f, 分配器护栏
-               exit(77) —— 三个窗口客户端全部瞬间死亡。
-               .so 的 .tdata 镜像由 so_tls_image 那条路径负责, 与此无关。 */
-            if (tls_filesz) *tls_filesz = 0;
-            if (tls_main_off) *tls_main_off = 0;
-            kinfoln("[dynlink] TLS: only .so (%llu bytes)", (unsigned long long)so_mem);
-        } else {
-            /* 布局 [ 主程序 TLS | .so TLS ]: 主程序是 local-exec,
-               它的偏移不能动, 所以主程序占块首, .so 顺延。
-               同样**不加** TCB 的 8 字节 (理由同上)。 */
-            g_tls_so_base = dl_align_up(main_mem, so_align);
-            if (tls_memsz) *tls_memsz = g_tls_so_base + so_mem;
-            if (tls_main_off) *tls_main_off = 0;
-            kinfoln("[dynlink] TLS merged: main=%llu @0, so=%llu @%llu, total=%llu, align=%llu",
-                    (unsigned long long)main_mem,
-                    (unsigned long long)so_mem,
-                    (unsigned long long)g_tls_so_base,
-                    (unsigned long long)(tls_memsz ? *tls_memsz : 0),
-                    (unsigned long long)so_align);
+    /* 每个 .so 的 .tdata 镜像按**各自的 tls_base** 落进 so_tls_out ——
+       消费方把整块 so_tls_out 拷到合并块首, 所以这里的偏移必须与 dl_relocate
+       里 TPOFF64 用的 module_tls_base 完全一致。
+       旧实现固定放在偏移 0, 与 so 的 tls_base(=ALIGN_UP(main_mem, so_align))
+       差了一个 main_mem: 主程序带 PT_TLS 时, .so 的已初始化 TLS 变量会去读
+       .tbss 的 0。桌面主程序 PT_TLS memsz=0x80、libsky .tdata=0x20, 正好差
+       128 字节。 */
+    for (int k = 1; k < nobj; k++) {
+        uint64_t f = objs[k].tls_filesz;
+        if (!f || !so_tls_out) continue;
+        if (objs[k].tls_base + f > so_tls_out_cap) {
+            kerrorln("[dynlink] %s: TLS image (%llu+%llu) exceeds buffer (%llu)",
+                     objs[k].name, (unsigned long long)objs[k].tls_base,
+                     (unsigned long long)f, (unsigned long long)so_tls_out_cap);
+            continue;
         }
-        /* .so 的 TLS 初始镜像交给调用方 (STATIC_TLS 数据必须先落在块里) */
-        if (so_tls_out && so_tls_out_cap >= so_file && so_file > 0) {
-            __memcpy(so_tls_out, (void*)(so_img + objs[1].tls_src_off), so_file);
-            if (so_tls_out_cap > so_file)
-                _memset((uint8_t*)so_tls_out + so_file, 0, so_tls_out_cap - so_file);
-        }
-        /* 关键: 线程指针相对块首的偏移。消费方 (task.cpp / exec.cpp) 建块时
-           用的是 `tcb_base = tls_mem + ALIGN_UP(tls_memsz, tls_align)`, 所以这
-           里必须用同一个式子, 否则 TPOFF 会整体偏掉 (实测差 832 字节)。 */
-        g_tls_fs_off = dl_align_up(tls_memsz ? *tls_memsz : 0, so_align);
+        __memcpy(so_tls_out + objs[k].tls_base,
+                 (void*)(sos[k - 1].img + objs[k].tls_src_off), f);
     }
 
-    /* 无论有没有 .so TLS, 都把最终布局打出来 —— 排查 TLS 偏移问题时这是
-       第一手资料 (当年就是靠"算出期望地址 vs 实测地址"才看出差 832 字节)。
-       `total` 是合并后的 tls_memsz (消费方还会再 ALIGN_UP 一次加 8 字节 TCB)。 */
-    kinfoln("[dynlink] TLS layout: total=%llu, so_base=%llu, fs_off=%llu, "
-            "main TPOFF@addend0=%lld, so TPOFF@addend0=%lld",
-            (unsigned long long)(tls_memsz ? *tls_memsz : 0),
-            (unsigned long long)g_tls_so_base,
-            (unsigned long long)g_tls_fs_off,
-            (long long)(0 - g_tls_fs_off),
-            (long long)(g_tls_so_base - g_tls_fs_off));
+    /* 把最终布局打出来 —— 排查 TLS 偏移问题时这是第一手资料 (当年就是靠
+       "算出期望地址 vs 实测地址"才看出差 832 字节)。 */
+    kinfoln("[dynlink] TLS layout: main=%llu @0, total=%llu, align=%llu, "
+            "fs_off=%llu, main TPOFF@addend0=%lld",
+            (unsigned long long)main_mem, (unsigned long long)total,
+            (unsigned long long)maxalign, (unsigned long long)g_tls_fs_off,
+            (long long)(0 - g_tls_fs_off));
 
     /* 第一趟: 只做 RELATIVE (让字符串表/GOT 自身可用) */
     for (int k = 0; k < nobj; k++) {
@@ -1001,30 +1062,47 @@ int elf_dyn_apply(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
     if (out_so_tls_len)      *out_so_tls_len = 0;
     if (out_tls_main_data_off) *out_tls_main_data_off = 0;
 
-    uint8_t *so_img = nullptr;
-    uint64_t so_len = 0;
-    char so_name[96];
+    dl_so_img sos[DL_MAX_DEPS];
+    _memset(sos, 0, sizeof(sos));
+    int nso = 0;
     uint64_t tls_main_off = 0;
 
-    int dr = dyn_read_needed(main_img, main_len, &so_img, &so_len,
-                             so_name, sizeof(so_name));
-    kinfoln("[dynlink] apply: dr=%d name='%s' so_len=%llu main_bias=0x%llx",
-            dr, so_name, (unsigned long long)so_len,
-            (unsigned long long)main_bias);
-    if (dr < 0) { if (so_img) kfree(so_img); return dr; }
+    int dr = dyn_read_needed_all(main_img, main_len, sos, DL_MAX_DEPS, &nso);
+    kinfoln("[dynlink] apply: dr=%d nso=%d main_bias=0x%llx",
+            dr, nso, (unsigned long long)main_bias);
+    if (dr < 0) {
+        for (int i = 0; i < nso; i++) if (sos[i].img) kfree(sos[i].img);
+        return dr;
+    }
     if (dr == 0) return 0;                      /* 静态程序: 什么都不做 */
 
-    /* .so TLS 初始镜像暂存区 (STATIC_TLS: 数据必须先落在合并块首部) */
-    uint64_t cap = 4096;
+    /* .so TLS 初始镜像暂存区 (STATIC_TLS: 数据必须先落在合并块里)。
+       上界取"主程序 TLS + 各 .so TLS 的 memsz 之和", 向上取整到页 —— 合并块
+       的实际布局只会更紧凑, 所以这个上界一定够。
+       **不能**再用固定的 4096: 消费方按 out_so_tls_len 把整块拷进 TLS 块, 而
+       TLS 块只有 ALIGN_UP(tls_memsz, align)+8 字节, 缓冲比它大就是越界写。 */
+    uint64_t need = (tls_memsz ? *tls_memsz : 0);
+    for (int i = 0; i < nso; i++) {
+        Elf64_Ehdr *eh = (Elf64_Ehdr*)sos[i].img;
+        Elf64_Phdr *ph = (Elf64_Phdr*)(sos[i].img + eh->e_phoff);
+        for (int k = 0; k < eh->e_phnum; k++)
+            if (ph[k].p_type == 7 /* PT_TLS */) need += ph[k].p_memsz;
+    }
+    uint64_t cap = dl_align_up(need ? need : 4096, 4096);
     uint8_t *timg = (uint8_t*)kmalloc(cap);
-    if (!timg) { kfree(so_img); return -ENOMEM; }
+    if (!timg) {
+        for (int i = 0; i < nso; i++) if (sos[i].img) kfree(sos[i].img);
+        return -ENOMEM;
+    }
     _memset(timg, 0, cap);
 
     int r2 = elf_dyn_prepare(main_img, main_len, pm,
                              tls_offset, tls_memsz, tls_filesz, tls_align,
-                             so_img, so_len, so_name,
+                             sos, nso,
                              &tls_main_off, timg, cap, main_bias);
-    kfree(so_img); so_img = nullptr;
+    for (int i = 0; i < nso; i++) {
+        if (sos[i].img) { kfree(sos[i].img); sos[i].img = nullptr; }
+    }
     if (r2 != 0) {
         kerrorln("[dynlink] prepare failed: %d", r2);
         kfree(timg);
@@ -1032,7 +1110,11 @@ int elf_dyn_apply(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
     }
     if (out_so_tls_img) *out_so_tls_img = timg;
     else                kfree(timg);
-    if (out_so_tls_len) *out_so_tls_len = cap;
+    /* 只交出"合并块实际用到的部分": 消费方 memcpy(tls_mem, img, len), len
+       超过 ALIGN_UP(tls_memsz, align)+8 就是往 TLS 块外写。 */
+    uint64_t used = (tls_memsz ? *tls_memsz : 0);
+    if (used > cap) used = cap;
+    if (out_so_tls_len) *out_so_tls_len = used;
     if (out_tls_main_data_off) *out_tls_main_data_off = tls_main_off;
     return 1;                                   /* >0 = 真的做了动态链接 */
 }

@@ -154,6 +154,21 @@ $(SOBJDIR)/%.cpp.o: %.cpp
 -include $(SO_DEPS)
 
 # ==============================================
+# LuaJIT 共享库 (luajit.so) —— 阶段 2
+# ----------------------------------------------
+# luajit.so 住在 $(BINDIR) 里，而 clean 会 `rm -rf $(BINDIR)`，所以 `make cm`
+# (先 clean 再构建) 必须在这里把它重建出来 —— 否则 programs/desktop 链接时
+# 只看到 "cannot find -l:luajit.so"。
+# 顺序上必须排在 libsky.so 之后：luajit.so 的 libc 符号全部留给 libsky.so 解析
+# (DT_NEEDED=libsky.so)，链接期仍需要它在 -L 路径上。
+# ==============================================
+LUAJIT_SO = $(BINDIR)/luajit.so
+
+$(LUAJIT_SO): $(SOTARGET) Makefile
+	@echo "MAKE    luajit/"
+	@$(MAKE) --no-print-directory -C luajit
+
+# ==============================================
 # 主规则
 # ==============================================
 # 默认目标必须显式指定: 本文件里 `so:` 规则在 `all:` 之前出现, make 会把
@@ -163,7 +178,7 @@ $(SOBJDIR)/%.cpp.o: %.cpp
 # 这种"lib 看起来构建成功、程序却链接失败"的错最费时间, 所以这里钉死默认目标。
 .DEFAULT_GOAL := all
 
-all: $(OBJDIR) $(BINDIR) $(TARGET) $(SOTARGET)
+all: $(OBJDIR) $(BINDIR) $(TARGET) $(SOTARGET) $(LUAJIT_SO)
 $(info $(OBJS))
 # 构建静态库
 $(TARGET): $(OBJS)
@@ -203,6 +218,7 @@ $(BINDIR):
 # 清理规则
 # ==============================================
 clean:
+	@$(MAKE) --no-print-directory -C luajit clean
 	rm -rf $(OBJDIR) $(BINDIR) $(SOBJDIR)
 	@echo "Library all cleaned."
 

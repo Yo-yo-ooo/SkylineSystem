@@ -41,15 +41,15 @@ static const char kThemeAurora[] = R"LUA_AURORA(
 local fb = wallpaper
 local w, h = fb.width, fb.height
 local top, bottom = 0x102040, 0x7A2F6E
-local tr, tg, tb = (top >> 16) & 0xFF, (top >> 8) & 0xFF, top & 0xFF
-local br, bg, bb = (bottom >> 16) & 0xFF, (bottom >> 8) & 0xFF, bottom & 0xFF
+local tr, tg, tb = bit.band(bit.rshift(top, 16), 0xFF), bit.band(bit.rshift(top, 8), 0xFF), bit.band(top, 0xFF)
+local br, bg, bb = bit.band(bit.rshift(bottom, 16), 0xFF), bit.band(bit.rshift(bottom, 8), 0xFF), bit.band(bottom, 0xFF)
 local den = (h > 1) and (h - 1) or 1
 for y = 0, h - 1 do
     local t = y / den
     local r = math.floor(tr + (br - tr) * t + 0.5)
     local g = math.floor(tg + (bg - tg) * t + 0.5)
     local b = math.floor(tb + (bb - tb) * t + 0.5)
-    fb.hline(0, y, w, (r << 16) | (g << 8) | b)
+    fb.hline(0, y, w, bit.bor(bit.lshift(r, 16), bit.lshift(g, 8), b))
 end
 
 -- 极光带：顶部若干水平光带
@@ -89,15 +89,15 @@ static const char kThemeEmber[] = R"LUA_EMBER(
 local fb = wallpaper
 local w, h = fb.width, fb.height
 local top, bottom = 0x2A0F14, 0x9C3B2E
-local tr, tg, tb = (top >> 16) & 0xFF, (top >> 8) & 0xFF, top & 0xFF
-local br, bg, bb = (bottom >> 16) & 0xFF, (bottom >> 8) & 0xFF, bottom & 0xFF
+local tr, tg, tb = bit.band(bit.rshift(top, 16), 0xFF), bit.band(bit.rshift(top, 8), 0xFF), bit.band(top, 0xFF)
+local br, bg, bb = bit.band(bit.rshift(bottom, 16), 0xFF), bit.band(bit.rshift(bottom, 8), 0xFF), bit.band(bottom, 0xFF)
 local den = (h > 1) and (h - 1) or 1
 for y = 0, h - 1 do
     local t = y / den
     local r = math.floor(tr + (br - tr) * t + 0.5)
     local g = math.floor(tg + (bg - tg) * t + 0.5)
     local b = math.floor(tb + (bb - tb) * t + 0.5)
-    fb.hline(0, y, w, (r << 16) | (g << 8) | b)
+    fb.hline(0, y, w, bit.bor(bit.lshift(r, 16), bit.lshift(g, 8), b))
 end
 
 -- 底部余烬：自下而上的暖色光带
@@ -139,15 +139,15 @@ static const char kThemeMint[] = R"LUA_MINT(
 local fb = wallpaper
 local w, h = fb.width, fb.height
 local top, bottom = 0x0F2A24, 0x2E7A5E
-local tr, tg, tb = (top >> 16) & 0xFF, (top >> 8) & 0xFF, top & 0xFF
-local br, bg, bb = (bottom >> 16) & 0xFF, (bottom >> 8) & 0xFF, bottom & 0xFF
+local tr, tg, tb = bit.band(bit.rshift(top, 16), 0xFF), bit.band(bit.rshift(top, 8), 0xFF), bit.band(top, 0xFF)
+local br, bg, bb = bit.band(bit.rshift(bottom, 16), 0xFF), bit.band(bit.rshift(bottom, 8), 0xFF), bit.band(bottom, 0xFF)
 local den = (h > 1) and (h - 1) or 1
 for y = 0, h - 1 do
     local t = y / den
     local r = math.floor(tr + (br - tr) * t + 0.5)
     local g = math.floor(tg + (bg - tg) * t + 0.5)
     local b = math.floor(tb + (bb - tb) * t + 0.5)
-    fb.hline(0, y, w, (r << 16) | (g << 8) | b)
+    fb.hline(0, y, w, bit.bor(bit.lshift(r, 16), bit.lshift(g, 8), b))
 end
 
 -- 下半屏棋盘：两种贴近渐变底色的绿，保持壁纸整体协调
@@ -205,13 +205,13 @@ static const char kNotes[] =
     "\n"
     "Welcome to SkylineSystem.\n"
     "\n"
-    "- Themes (Lua 5.4, wallpaper drawn by script): /mp/theme_*.lua\n"
+    "- Themes (LuaJIT 2.1, wallpaper drawn by script): /mp/theme_*.lua\n"
     "- Theme index (Settings): /mp/themes.index\n"
     "- Notepad file list: /mp/files.index\n"
     "- Desktop startup script: /mp/desktop.lua\n"
     "\n"
     "本文件由 Installer 自动写入 /mp/notes.txt。\n"
-    "主题脚本由桌面内嵌的 Lua 5.4 执行，壁纸由脚本直接绘制到 wallpaper framebuffer；\n"
+    "主题脚本由桌面经 /mp/luajit.so (LuaJIT 2.1) 执行，壁纸由脚本直接绘制到 wallpaper framebuffer；\n"
     "窗口圆角/颜色由 sky.set_window_style 配置。\n";
 
 struct Resource {
