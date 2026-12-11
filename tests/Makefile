@@ -41,6 +41,14 @@ bin/art_replay: art_replay.cpp common/kernel_shim.cpp $(HEAP_SRC) $(ART_SRC)
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
 
+# memmove_fscpuf 小尺寸正向拷贝回归 (kernel/src/klib/meme.cpp)
+# 必须直接编 meme.cpp: tests/common/kernel_shim.cpp 的 _memmove 转发到 libc,
+# 走那条路永远测不出内核自己的 memmove 缺陷。
+meme: bin/meme_test
+bin/meme_test: meme/main.cpp ../kernel/src/klib/meme.cpp
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
+
 # 用户态分配器宿主测试 (allocator.c + mmap 桩)
 alloc: bin/alloc_test
 bin/alloc_test: alloc/alloc_main.cpp ../lib/stdc/allocator/allocator.c ../lib/stdc/allocator/sct.c
@@ -154,7 +162,7 @@ bin/memops_asan: memops/main.cpp memops/memops_shim.c
 	  $(MEM_INC) memops/main.cpp bin/memops_shim_asan.o bin/memops_asan_obj.o -o $@ $(LDLIBS)
 
 .PHONY: all slub slub-poison fc fc-asan sched clean art-mini art-replay alloc fuzz \
-        memops memops-bench memops-asan kmod kmod-asan stdc
+        memops memops-bench memops-asan kmod kmod-asan stdc meme
 all: slub slub-poison fc sched memops
 
 slub: bin/slub_test

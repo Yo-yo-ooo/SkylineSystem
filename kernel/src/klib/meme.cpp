@@ -129,6 +129,22 @@ func_optimize(3) void *memmove_fscpuf(void *dst, const void *src, size_t n) {
                           :: "memory");
             return dst;
         }
+        /* ============ 修复: 小尺寸正向拷贝被静默丢弃 ============
+           原实现在 x86_64 上 n < 16 时既不拷贝也不 return —— 直接落到函数
+           末尾 return dst, 源数据原封不动。
+           受害者: ART 的 remove_child16/remove_child4 用
+             _memmove(n->keys+pos, n->keys+pos+1, num_children-1-pos)
+           平移 keys[] (目的地址低于源地址, 1~15 字节, 正好落进这个空洞);
+           同一次删除里 children[] 的 _memmove 是 8 字节指针 ×同样元素数
+           (>= 16 字节) 走 rep movsb 正常执行 —— 于是 keys[] 与 children[]
+           从被删键位置起整体错位一格, num_children 还少 1。
+           之后 find_child 按 keys[] 定位到**错位的** children 槽, 取出的是
+           另一个 pid 的叶子, leaf_matches 失败 → art_search 返回 NULL,
+           活着的 pid 被 kill(pid,0) 判死 → WM 把活窗口 drop 掉。
+           art_insert_internal 的前缀调整 _memmove(n->partial, n->partial+
+           prefix_diff+1, ...) 同样中招。 */
+        while (n--) *d++ = *s++;
+        return dst;
 #else
         return memcpy_fscpuf(dst, src, n);
 #endif
@@ -149,16 +165,24 @@ func_optimize(3) void *memmove_fscpuf(void *dst, const void *src, size_t n) {
         }
 
         // 反向主循环展开
+        /* ============ 修复: 64 字节块内必须**从高到低**逐字拷贝 ============
+           原实现 d/s 先整体回退 64 字节, 然后按 [0]→[7] 递增顺序搬 8 个字。
+           区间重叠且 dst > src 时 (memmove 的反向场景正是如此), 写 d[0] 会盖掉
+           s[1] 的源数据, 后续字读到的是已被污染的值 —— 整块被"顺移"成第一字
+           的重复。ART 的 add_child16/add_child4 用
+             _memmove(n->children+idx+1, n->children+idx, (nc-idx)*sizeof(void*))
+           把 children[] 整体后移一槽 (dst > src, 重叠), 一旦要挪的槽数 >= 8
+           (>= 64 字节) 就正好落进这个循环。 */
         while (n >= 64) {
             d -= 64; s -= 64;
-            ((unaligned_uint64_t *)d)[0] = ((const unaligned_uint64_t *)s)[0];
-            ((unaligned_uint64_t *)d)[1] = ((const unaligned_uint64_t *)s)[1];
-            ((unaligned_uint64_t *)d)[2] = ((const unaligned_uint64_t *)s)[2];
-            ((unaligned_uint64_t *)d)[3] = ((const unaligned_uint64_t *)s)[3];
-            ((unaligned_uint64_t *)d)[4] = ((const unaligned_uint64_t *)s)[4];
-            ((unaligned_uint64_t *)d)[5] = ((const unaligned_uint64_t *)s)[5];
-            ((unaligned_uint64_t *)d)[6] = ((const unaligned_uint64_t *)s)[6];
             ((unaligned_uint64_t *)d)[7] = ((const unaligned_uint64_t *)s)[7];
+            ((unaligned_uint64_t *)d)[6] = ((const unaligned_uint64_t *)s)[6];
+            ((unaligned_uint64_t *)d)[5] = ((const unaligned_uint64_t *)s)[5];
+            ((unaligned_uint64_t *)d)[4] = ((const unaligned_uint64_t *)s)[4];
+            ((unaligned_uint64_t *)d)[3] = ((const unaligned_uint64_t *)s)[3];
+            ((unaligned_uint64_t *)d)[2] = ((const unaligned_uint64_t *)s)[2];
+            ((unaligned_uint64_t *)d)[1] = ((const unaligned_uint64_t *)s)[1];
+            ((unaligned_uint64_t *)d)[0] = ((const unaligned_uint64_t *)s)[0];
             n -= 64;
         }
 
@@ -181,16 +205,17 @@ func_optimize(3) void *memmove_fscpuf(void *dst, const void *src, size_t n) {
             n -= tail;
         }
 
+        /* 同上: 块内必须从高到低, 否则重叠区间会被污染 */
         while (n >= 64) {
             d -= 64; s -= 64;
-            ((unaligned_uint64_t *)d)[0] = ((const unaligned_uint64_t *)s)[0];
-            ((unaligned_uint64_t *)d)[1] = ((const unaligned_uint64_t *)s)[1];
-            ((unaligned_uint64_t *)d)[2] = ((const unaligned_uint64_t *)s)[2];
-            ((unaligned_uint64_t *)d)[3] = ((const unaligned_uint64_t *)s)[3];
-            ((unaligned_uint64_t *)d)[4] = ((const unaligned_uint64_t *)s)[4];
-            ((unaligned_uint64_t *)d)[5] = ((const unaligned_uint64_t *)s)[5];
-            ((unaligned_uint64_t *)d)[6] = ((const unaligned_uint64_t *)s)[6];
             ((unaligned_uint64_t *)d)[7] = ((const unaligned_uint64_t *)s)[7];
+            ((unaligned_uint64_t *)d)[6] = ((const unaligned_uint64_t *)s)[6];
+            ((unaligned_uint64_t *)d)[5] = ((const unaligned_uint64_t *)s)[5];
+            ((unaligned_uint64_t *)d)[4] = ((const unaligned_uint64_t *)s)[4];
+            ((unaligned_uint64_t *)d)[3] = ((const unaligned_uint64_t *)s)[3];
+            ((unaligned_uint64_t *)d)[2] = ((const unaligned_uint64_t *)s)[2];
+            ((unaligned_uint64_t *)d)[1] = ((const unaligned_uint64_t *)s)[1];
+            ((unaligned_uint64_t *)d)[0] = ((const unaligned_uint64_t *)s)[0];
             n -= 64;
         }
 
